@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from nextlevelapex.core.registry import task
 from nextlevelapex.core.task import TaskContext, TaskResult
 from nextlevelapex.tasks.dns_stack_runtime import (
     ensure_colima_runtime,
@@ -10,8 +9,8 @@ from nextlevelapex.tasks.dns_stack_runtime import (
 )
 
 
-@task("Pi-hole DNS Sinkhole")
 def setup_pihole(context: TaskContext) -> TaskResult:
+    """Compatibility helper; only ``DNS Stack Setup`` is task-registered."""
     settings, messages = load_dns_settings(context["config"])
     changed = False
     details: dict[str, object] = {}

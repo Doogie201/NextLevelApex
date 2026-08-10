@@ -47,7 +47,6 @@ app = typer.Typer(help="NextLevelApex Orchestrator")
 # Explicit registry of allowed task modules to prevent arbitrary code execution (CWE-94)
 ALLOWED_MODULES = [
     "brew",
-    "cloudflared",
     "dev_tools",
     "dns_sanity",
     "dns_stack",
@@ -57,7 +56,6 @@ ALLOWED_MODULES = [
     "network",
     "ollama",
     "optional",
-    "pihole",
     "security",
     "system",
 ]
@@ -123,8 +121,16 @@ def _sudoers_escape_arg(arg: str) -> str:
 def _render_sudoers_rule(user: str, interface: str) -> str:
     commands = [
         ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setstealthmode", "on"],
-        ["/usr/sbin/networksetup", "-setdnsservers", interface, "127.0.0.1"],
+        ["/usr/sbin/networksetup", "-setdnsservers", interface, "127.0.0.2"],
+        ["/usr/sbin/networksetup", "-setdnsservers", interface, "192.168.64.2"],
         ["/usr/sbin/networksetup", "-setdnsservers", interface, "Empty"],
+        ["/sbin/pfctl", "-s", "info"],
+        ["/sbin/pfctl", "-sn"],
+        ["/sbin/pfctl", "-sr"],
+        ["/sbin/pfctl", "-a", "com.nextlevelapex.dns", "-sn"],
+        ["/sbin/pfctl", "-a", "com.nextlevelapex.dns", "-sr"],
+        ["/sbin/pfctl", "-s", "References"],
+        ["/bin/cat", "/var/run/com.nextlevelapex.dns-pf.token"],
     ]
     rendered_cmds = [" ".join(_sudoers_escape_arg(arg) for arg in cmd) for cmd in commands]
     return f"{user} ALL=(root) NOPASSWD: {', '.join(rendered_cmds)}\n"
@@ -220,12 +226,27 @@ def discover_files_for_hashing() -> List[Path]:
     Returns all config/manifest files to hash for drift detection.
     Dynamically resolved from APP_ROOT to avoid hardcoded paths.
     """
-    docker_dir = APP_ROOT.parent / "docker"
     assets_dir = APP_ROOT.parent / "assets"
     schema_dir = APP_ROOT / "schema"
     files = [
-        docker_dir / "orchestrate.sh",
         assets_dir / "launch_agents" / "com.local.doh.plist.j2",
+        assets_dir / "launch_agents" / "com.nextlevelapex.coredns.plist.j2",
+        assets_dir / "launch_daemons" / "com.nextlevelapex.coredns-frontdoor.plist",
+        assets_dir / "launch_daemons" / "com.nextlevelapex.lo0-alias.plist",
+        assets_dir / "launch_daemons" / "com.nextlevelapex.dns-pf.plist",
+        assets_dir / "launch_daemons" / "com.nextlevelapex.dns-pf-enable.plist",
+        assets_dir / "dnscrypt-proxy" / "dnscrypt-proxy.toml.j2",
+        assets_dir / "coredns" / "Corefile.j2",
+        assets_dir / "coredns" / "Corefile-frontdoor",
+        assets_dir / "pf" / "com.nextlevelapex.dns",
+        assets_dir / "pf" / "com.nextlevelapex.dns-fallback",
+        assets_dir / "bin" / "dns-pf-ensure.sh",
+        assets_dir / "bin" / "dns-pf-enable.sh",
+        assets_dir / "bin" / "dns-stack-healthcheck.sh",
+        assets_dir / "bin" / "dns-stack-selfheal.sh",
+        assets_dir / "bin" / "dns-watchdog-reconcile.sh",
+        assets_dir / "bin" / "nextlevelapex-dns-cutover-lease.sh",
+        assets_dir / "launch_agents" / "com.nextlevelapex.dns-health.plist.j2",
         schema_dir / "config.v1.schema.json",
     ]
     # Filter only existing files to avoid errors
@@ -268,7 +289,13 @@ def run_task(
     elif callable(task_callable):
         raw_result = task_callable(context)
         if hasattr(raw_result, "success"):
-            status = "PASS" if raw_result.success else "FAIL"
+            raw_details = getattr(raw_result, "details", None)
+            degraded = (
+                raw_result.success
+                and isinstance(raw_details, dict)
+                and raw_details.get("operational_status") == "degraded_filtering"
+            )
+            status = "DEGRADED" if degraded else "PASS" if raw_result.success else "FAIL"
             msgs = getattr(raw_result, "messages", [])
 
             # Format messages if it's a list of tuples like (Severity, str)
@@ -279,7 +306,11 @@ def run_task(
             else:
                 details = str(msgs) if msgs else "No details"
 
-            result = {"status": status, "details": details}
+            result = {
+                "status": status,
+                "details": raw_details if raw_details is not None else details,
+                "messages": details,
+            }
 
             # Carry over arbitrary attributes like remediation_plan if they somehow exist on the tuple
             if hasattr(raw_result, "remediation_plan"):
@@ -481,12 +512,19 @@ def main(
 
             # Ensure details is a dict before passing to update_task_health
             details_raw = result.get("details")
-            details_dict = {"message": str(details_raw)} if details_raw is not None else None
+            details_dict = (
+                details_raw
+                if isinstance(details_raw, dict)
+                else {"message": str(details_raw)} if details_raw is not None else None
+            )
 
             update_task_health(name, status, details_dict, state)
             if status == "PASS":
                 mark_section_complete(name, state)
                 print("    [PASS]")
+            elif status == "DEGRADED":
+                mark_section_failed(name, state)
+                print("    [DEGRADED/RETRY]")
             else:
                 mark_section_failed(name, state)
                 print("    [FAIL/WARN]")
@@ -723,7 +761,9 @@ def auto_fix(dry_run: bool = typer.Option(False, help="Show fixes but do not exe
     failures_remaining = 0
 
     failed_tasks = [
-        t for t, info in state.get("task_status", {}).items() if info.get("status") == "FAIL"
+        t
+        for t, info in state.get("task_status", {}).items()
+        if info.get("status") in {"FAIL", "DEGRADED"}
     ]
     if not failed_tasks:
         failed_tasks = [t for t in state.get("failed_sections", []) if t in discovered]

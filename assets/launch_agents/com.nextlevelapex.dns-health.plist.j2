@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.nextlevelapex.dns-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{ SUPERVISOR_PATH }}</string>
+    <string>--timeout</string>
+    <string>270</string>
+    <string>--</string>
+    <string>/bin/zsh</string>
+    <string>{{ HEALTHCHECK_PATH }}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>{{ WORKING_DIRECTORY }}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>StandardOutPath</key>
+  <string>{{ LOG_PATH }}</string>
+  <key>StandardErrorPath</key>
+  <string>{{ LOG_PATH }}</string>
+</dict>
+</plist>

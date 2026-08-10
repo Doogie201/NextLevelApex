@@ -28,11 +28,11 @@ describe("allowlist", () => {
       "Task                   | Status   | Last Update         ",
       "--------------------------------------------------------",
       "DNS Stack Sanity Check | PASS     | 2026-02-21T00:00:00",
-      "Cloudflared DoH        | FAIL     | 2026-02-21T00:00:00",
+      "DNSCrypt Proxy         | FAIL     | 2026-02-21T00:00:00",
     ].join("\n");
 
     const names = parseTaskNamesFromListTasks(output);
-    expect(names).toEqual(["DNS Stack Sanity Check", "Cloudflared DoH"]);
+    expect(names).toEqual(["DNS Stack Sanity Check", "DNSCrypt Proxy"]);
     expect(() => ensureTaskIsDiscovered("DNS Stack Sanity Check", names)).not.toThrow();
     expect(() => ensureTaskIsDiscovered("Mise Globals", names)).toThrow(AllowlistError);
   });

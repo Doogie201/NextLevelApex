@@ -48,7 +48,7 @@ describe("history storage", () => {
 
     const diagnoseEvent = sampleEvent({
       stdout:
-        'DNS_MODE=local-private RESOLVER=192.168.64.2 PIHOLE=running PIHOLE_UPSTREAM=host.docker.internal#5053 CLOUDFLARED=ok PLAINTEXT_DNS=no NOTES="token=super-secret-token-value"',
+        'DNS_MODE=local-private RESOLVER=127.0.0.2 PIHOLE=reachable PIHOLE_UPSTREAM=host.docker.internal#5053 COREDNS=ok DNSCRYPT_PROXY=ok ROOT_DOT=standby PLAINTEXT_DNS=no NOTES="token=super-secret-token-value"',
       note: "api_key: local-secret",
       stderr: "/Users/demo/.config/nextlevelapex/credentials.json",
     });

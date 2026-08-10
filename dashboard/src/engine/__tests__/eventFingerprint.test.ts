@@ -16,13 +16,13 @@ describe("eventFingerprint", () => {
     const first = buildEventFingerprint({
       severity: "WARN",
       label: "  Diagnose ",
-      message: "Cloudflared not running \nmore details",
+      message: "DNSCrypt Proxy not running \nmore details",
       reasonCode: "EXEC_ERROR",
     });
     const second = buildEventFingerprint({
       severity: "WARN",
       label: "diagnose",
-      message: " cloudflared   not   running ",
+      message: " dnscrypt proxy   not   running ",
       reasonCode: "EXEC_ERROR",
     });
 

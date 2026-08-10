@@ -23,6 +23,8 @@ except (json.JSONDecodeError, OSError) as e:
 log = LoggerProxy(__name__)
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "nextlevelapex" / "config.json"
+CANONICAL_DOH_METHOD = "host_dnscrypt_proxy"
+LEGACY_DOH_METHODS = {"host_cloudflared", "pihole_builtin", "none"}
 
 # Define a basic default structure in case the file is missing
 # In a more robust version, this might be loaded from templates/default_config.json
@@ -102,6 +104,81 @@ def _deep_update(base: dict[str, Any], updates: dict[str, Any]) -> None:
             base[k] = v
 
 
+def migrate_legacy_dns_config(config: Any) -> bool:
+    """Migrate retired or newly constrained DNS fields before strict validation.
+
+    The old runtime enforced the host proxy even when ``doh_method`` contained one
+    of the other legacy enum values. Mapping all legacy values to the one supported
+    DNSCrypt Proxy path therefore preserves effective behavior. The user file is
+    intentionally not rewritten as a side effect of loading it.
+    """
+
+    if not isinstance(config, dict):
+        return False
+
+    networking = config.get("networking")
+    if not isinstance(networking, dict):
+        return False
+
+    changed = False
+    doh_method = networking.get("doh_method")
+    if doh_method is not None and doh_method != CANONICAL_DOH_METHOD:
+        networking["doh_method"] = CANONICAL_DOH_METHOD
+        changed = True
+
+    canonical_networking = {
+        "resolver_ip": "192.168.64.2",
+        "system_resolver_ip": "127.0.0.2",
+    }
+    for key, value in canonical_networking.items():
+        if key in networking and networking[key] != value:
+            networking[key] = value
+            changed = True
+
+    canonical_nested: dict[str, dict[str, Any]] = {
+        "pihole": {
+            "upstream": "host.docker.internal#5053",
+            "loopback_ip": "127.0.0.1",
+            "loopback_port": 53053,
+        },
+        "dnscrypt_proxy_host_agent": {
+            "enable": True,
+            "listen_address": "127.0.0.1",
+            "listen_port": 5053,
+        },
+        "coredns_host_agent": {
+            "enable": True,
+            "listen_address": "127.0.0.1",
+            "listen_port": 15053,
+            "required_version": "1.14.6",
+        },
+    }
+    for section, values in canonical_nested.items():
+        nested = networking.get(section)
+        if not isinstance(nested, dict):
+            continue
+        for key, value in values.items():
+            if key in nested and nested[key] != value:
+                nested[key] = value
+                changed = True
+
+    legacy_agent = networking.pop("cloudflared_host_agent", None)
+    if legacy_agent is not None:
+        changed = True
+        if "dnscrypt_proxy_host_agent" not in networking:
+            # Cloudflared-specific binary, release, checksum, and upstream fields
+            # are deliberately not transferable to DNSCrypt Proxy.
+            migrated_agent: dict[str, Any] = {"enable": True}
+            if isinstance(legacy_agent, dict):
+                if legacy_agent.get("listen_address") == "127.0.0.1":
+                    migrated_agent["listen_address"] = "127.0.0.1"
+                if legacy_agent.get("listen_port") == 5053:
+                    migrated_agent["listen_port"] = 5053
+            networking["dnscrypt_proxy_host_agent"] = migrated_agent
+
+    return changed
+
+
 def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """
     Loads and validates configuration against our JSON Schema.
@@ -130,6 +207,11 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     if config_path.is_file():
         try:
             user_config = json.loads(config_path.read_text())
+            if migrate_legacy_dns_config(user_config):
+                log.warning(
+                    "Migrated retired Cloudflared DNS settings to the canonical "
+                    "DNSCrypt Proxy schema in memory."
+                )
             # Validate the user’s partial config (and pick up any new defaults)
             final_validator.validate(user_config)
         except json.JSONDecodeError as e:

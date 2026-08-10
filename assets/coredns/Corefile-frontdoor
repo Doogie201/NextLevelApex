@@ -1,0 +1,36 @@
+# Privileged port-53 front door for the dedicated 127.0.0.2 loopback address.
+# The installed copy and CoreDNS binary are root-owned and hash-pinned.
+.:53 {
+    bind 127.0.0.2
+    errors
+    # The first hop preserves authoritative filtering answers. Each block also
+    # carries its later stages so transport errors advance sequentially; next
+    # advances only actual SERVFAIL responses. The final stage is independent
+    # of every user service and uses fixed-IP Cloudflare DNS-over-TLS with SNI.
+    forward . 127.0.0.1:15053 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
+        tls_servername cloudflare-dns.com
+        policy sequential
+        max_fails 0
+        max_connect_attempts 4
+        read_timeout 1s
+        expire 0s
+        next SERVFAIL
+    }
+    forward . 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
+        tls_servername cloudflare-dns.com
+        policy sequential
+        max_fails 0
+        max_connect_attempts 3
+        read_timeout 1s
+        expire 0s
+        next SERVFAIL
+    }
+    forward . tls://1.1.1.1 tls://1.0.0.1 {
+        tls_servername cloudflare-dns.com
+        policy sequential
+        max_fails 0
+        max_connect_attempts 2
+        read_timeout 1s
+        expire 0s
+    }
+}

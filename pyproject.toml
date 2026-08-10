@@ -29,7 +29,14 @@ classifiers  = [
 packages = [{ include = "nextlevelapex" }]
 include  = [
   "nextlevelapex/schema/*.json",
-  "nextlevelapex/py.typed" # PEP 561 typing marker (create this empty file)
+  "nextlevelapex/py.typed", # PEP 561 typing marker (create this empty file)
+  { path = "assets/launch_agents/*.j2", format = ["sdist", "wheel"] },
+  { path = "assets/dnscrypt-proxy/*.j2", format = ["sdist", "wheel"] },
+  { path = "assets/coredns/*.j2", format = ["sdist", "wheel"] },
+  { path = "assets/coredns/Corefile-frontdoor", format = ["sdist", "wheel"] },
+  { path = "assets/pf/*", format = ["sdist", "wheel"] },
+  { path = "assets/launch_daemons/*", format = ["sdist", "wheel"] },
+  { path = "assets/bin/*", format = ["sdist", "wheel"] }
 ]
 
 [tool.poetry.urls]

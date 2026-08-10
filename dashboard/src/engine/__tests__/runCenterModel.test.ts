@@ -33,7 +33,7 @@ describe("runCenterModel", () => {
   it("builds deterministic summary with sorted tasks", () => {
     const model = buildRunCenterModel({
       commandId: "dryRunTask",
-      taskNames: ["Security", "Cloudflared", "Security", "DNS Stack Sanity Check"],
+      taskNames: ["Security", "DNSCrypt Proxy", "Security", "DNS Stack Sanity Check"],
       isBusy: false,
       toggles: {
         readOnly: true,
@@ -43,7 +43,11 @@ describe("runCenterModel", () => {
     });
 
     expect(model.canRun).toBe(true);
-    expect(model.summary.orderedTaskNames).toEqual(["Cloudflared", "DNS Stack Sanity Check", "Security"]);
+    expect(model.summary.orderedTaskNames).toEqual([
+      "DNS Stack Sanity Check",
+      "DNSCrypt Proxy",
+      "Security",
+    ]);
     expect(model.summary.taskCount).toBe(3);
     expect(model.summary.dryRun).toBe(true);
     expect(model.config?.commandId).toBe("dryRunTask");
@@ -59,9 +63,9 @@ describe("runCenterModel", () => {
     expect(duplicate.duplicate).toBe(true);
     expect(duplicate.reason).toBe("A preset with this name already exists.");
 
-    const unique = validatePresetName("Cloudflared checks", ["Baseline", "Security run"]);
+    const unique = validatePresetName("DNSCrypt checks", ["Baseline", "Security run"]);
     expect(unique.valid).toBe(true);
     expect(unique.duplicate).toBe(false);
-    expect(unique.normalized).toBe("Cloudflared checks");
+    expect(unique.normalized).toBe("DNSCrypt checks");
   });
 });

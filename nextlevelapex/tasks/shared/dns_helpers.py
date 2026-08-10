@@ -12,7 +12,7 @@ from __future__ import annotations
 from .. import dns_helpers as _dns
 
 # Public API
-cloudflared_status_check = _dns.cloudflared_status_check
+dnscrypt_proxy_status_check = _dns.dnscrypt_proxy_status_check
 pihole_status_check = _dns.pihole_status_check
 dns_sanity_check = _dns.dns_sanity_check
 run_all_dns_checks = _dns.run_all_dns_checks
@@ -29,8 +29,12 @@ _is_running = _dns._is_running
 _health = _dns._health
 _last_health_log = _dns._last_health_log
 EXPECTED_CONTEXT = _dns.EXPECTED_CONTEXT
+DNSCRYPT_PROXY_ADDRESS = _dns.DNSCRYPT_PROXY_ADDRESS
+DNSCRYPT_PROXY_PORT = _dns.DNSCRYPT_PROXY_PORT
 
 __all__ = [
+    "DNSCRYPT_PROXY_ADDRESS",
+    "DNSCRYPT_PROXY_PORT",
     "EXPECTED_CONTEXT",
     "_cmd_exists",
     "_engine_context",
@@ -41,8 +45,8 @@ __all__ = [
     "_is_running",
     "_last_health_log",
     "_run",
-    "cloudflared_status_check",
     "dns_sanity_check",
+    "dnscrypt_proxy_status_check",
     "is_container_running",
     "pihole_status_check",
     "run_all_dns_checks",

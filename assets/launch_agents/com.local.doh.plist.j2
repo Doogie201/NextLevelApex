@@ -1,17 +1,16 @@
-<!-- com.local.doh.plist.j2 -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- com.local.doh.plist - NextLevelApex managed local DoH proxy -->
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.local.doh</string>
 
     <key>ProgramArguments</key>
     <array>
-        <string>{{CLOUDFLARED_BIN}}</string>
-        <string>proxy-dns</string>
-        <string>--address</string><string>{{LISTEN_ADDRESS}}</string>
-        <string>--port</string><string>{{LISTEN_PORT}}</string>
-{% for upstream in UPSTREAMS %}
-        <string>--upstream</string><string>{{upstream}}</string>
-{% endfor %}
+        <string>{{ DNSCRYPT_PROXY_BIN }}</string>
+        <string>-config</string>
+        <string>{{ CONFIG_PATH }}</string>
+        <string>-logfile-truncate</string>
     </array>
 
     <key>RunAtLoad</key><true/>

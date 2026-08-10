@@ -1,0 +1,12 @@
+# Retired compatibility copy of the fixed NextLevelApex DNS egress policy.
+#
+# Runtime mode switching is intentionally gone. The root-owned front door at
+# 127.0.0.2:53 performs ordered transport fallback without PF translation.
+# Keep this legacy install asset identical to the canonical child policy until
+# all previously deployed installers have stopped referring to its path.
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
+pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 keep state (if-bound)
+block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53
+block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53

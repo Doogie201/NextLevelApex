@@ -4,7 +4,7 @@ describe("urlState helpers", () => {
   it("parses valid deep-link values", () => {
     expect(
       parseUrlState(
-        "?view=output&event=evt-123&session=run-1&compare=run-2&panel=events&severity=warn&group=severity&layout=focus-output&q=cloudflared",
+        "?view=output&event=evt-123&session=run-1&compare=run-2&panel=events&severity=warn&group=severity&layout=focus-output&q=dnscrypt-proxy",
       ),
     ).toEqual({
       view: "output",
@@ -15,7 +15,7 @@ describe("urlState helpers", () => {
       inspectorSection: "events",
       timelineGroup: "severity",
       workspace: "focus-output",
-      q: "cloudflared",
+      q: "dnscrypt-proxy",
     });
   });
 

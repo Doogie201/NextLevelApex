@@ -25,7 +25,7 @@ function buildResponse(overrides: Partial<CommandResponse> = {}): CommandRespons
     taskNames: [],
     taskResults: [
       {
-        taskName: "Cloudflared",
+        taskName: "DNSCrypt Proxy",
         status: "WARN",
         reason: "Retry against /Users/me/.config/secret/location",
       },

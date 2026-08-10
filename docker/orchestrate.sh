@@ -11,8 +11,15 @@ script. Use the Python task instead:
   poetry run nlx --task "DNS Stack Setup" --no-reports
 
 Authoritative path:
-  This Mac -> 192.168.64.2 -> Pi-hole on Colima -> host.docker.internal#5053
-  -> host cloudflared on 127.0.0.1:5053 -> Cloudflare DoH
+  macOS resolver 127.0.0.2:53
+  -> root-owned CoreDNS front door
+  -> user CoreDNS 127.0.0.1:15053
+  -> Pi-hole 127.0.0.1:53053 when available
+  -> DNSCrypt Proxy 127.0.0.1:5053 as an encrypted fallback
+  -> fixed-IP Cloudflare DNS-over-TLS as the independent root fallback
+
+PF is a static no-rdr enforcement layer; it never redirects DNS or switches
+forwarding modes.
 
 The older docker/unbound flow remains in the repository only as legacy reference
 material and is not the default or supported local-device path.

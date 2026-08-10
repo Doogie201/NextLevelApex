@@ -41,7 +41,7 @@ describe("nlxService diagnose handling", () => {
       .mockResolvedValueOnce({
         argv: ["poetry", "run", "nlx", "diagnose"],
         stdout:
-          'DNS_MODE=local-private RESOLVER=192.168.64.2 PIHOLE=running PIHOLE_UPSTREAM=host.docker.internal#5053 CLOUDFLARED=down PLAINTEXT_DNS=no NOTES="cloudflared-down"',
+          'DNS_MODE=encrypted-fallback RESOLVER=127.0.0.2 PIHOLE=missing PIHOLE_UPSTREAM=unknown COREDNS=ok DNSCRYPT_PROXY=ok ROOT_DOT=standby PLAINTEXT_DNS=no NOTES="encrypted-fallback-active"',
         stderr: "",
         exitCode: 1,
         timedOut: false,

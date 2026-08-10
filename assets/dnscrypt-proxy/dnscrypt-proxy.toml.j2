@@ -1,0 +1,67 @@
+##############################################
+# NextLevelApex local DoH proxy configuration
+# Managed replacement for the retired Cloudflared DNS proxy.
+#
+# Contract preserved for Pi-hole:
+#   Pi-hole -> host.docker.internal#5053 -> host 127.0.0.1:5053
+##############################################
+
+server_names = ['cloudflare-doh-1', 'cloudflare-doh-2']
+listen_addresses = [{{ LISTEN_ADDRESS }}]
+max_clients = 250
+
+ipv4_servers = true
+ipv6_servers = false
+dnscrypt_servers = false
+doh_servers = true
+odoh_servers = false
+
+require_dnssec = false
+require_nolog = true
+require_nofilter = true
+disabled_server_names = []
+
+force_tcp = false
+http3 = false
+timeout = 5000
+keepalive = 30
+lb_strategy = 'p2'
+
+log_level = 2
+log_file = {{ LOG_FILE }}
+log_file_latest = true
+log_files_max_size = 1
+log_files_max_age = 7
+log_files_max_backups = 1
+
+cert_refresh_delay = 240
+ignore_system_dns = true
+netprobe_timeout = 10
+# Connectivity probe only; port 443 keeps the physical path free of plaintext DNS sockets.
+netprobe_address = '1.1.1.1:443'
+block_ipv6 = false
+
+cache = true
+cache_size = 4096
+cache_min_ttl = 2400
+cache_max_ttl = 86400
+cache_neg_min_ttl = 60
+cache_neg_max_ttl = 600
+
+[query_log]
+file = ''
+format = 'tsv'
+
+[nx_log]
+file = ''
+format = 'tsv'
+
+[sources]
+
+[static]
+
+  [static.'cloudflare-doh-1']
+  stamp = 'sdns://AgcAAAAAAAAABzEuMC4wLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5'
+
+  [static.'cloudflare-doh-2']
+  stamp = 'sdns://AgcAAAAAAAAADjEwNC4xNi4xMzIuMjI5ABJkbnMuY2xvdWRmbGFyZS5jb20KL2Rucy1xdWVyeQ'

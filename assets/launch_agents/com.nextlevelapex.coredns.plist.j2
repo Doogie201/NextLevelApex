@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- com.nextlevelapex.coredns.plist - managed local DNS failover front -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.nextlevelapex.coredns</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{ COREDNS_BIN }}</string>
+        <string>-conf</string>
+        <string>{{ CONFIG_PATH }}</string>
+    </array>
+
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>ThrottleInterval</key><integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>{{ LOG_PATH }}</string>
+    <key>StandardErrorPath</key>
+    <string>{{ LOG_PATH }}</string>
+</dict>
+</plist>
