@@ -60,12 +60,16 @@ def staged(tmp_path, monkeypatch):
     monkeypatch.setattr(activation.os, 'geteuid', lambda: 501)
     monkeypatch.setenv('NEXTLEVELAPEX_DNS_CUTOVER_TOKEN', 'fixture-only')
     calls = []
+    monkeypatch.setattr(activation.time, 'sleep', lambda _: None)
+
+    def user_run(argv, **kwargs):
+        calls.append(argv)
+        address = '0.0.0.0' if 'doubleclick.net' in argv else '93.184.216.34'
+        stdout = f';; status: NOERROR,\nexample.com. 60 IN A {address}\n'
+        return subprocess.CompletedProcess(argv, 0, stdout, '')
+
     monkeypatch.setattr(activation, 'reload_jobs', lambda home: calls.append(['reload-user-jobs']))
-    monkeypatch.setattr(
-        activation,
-        'run',
-        lambda argv, **kwargs: calls.append(argv) or subprocess.CompletedProcess(argv, 0, '', ''),
-    )
+    monkeypatch.setattr(activation, 'run', user_run)
     monkeypatch.setattr(
         activation.subprocess,
         'run',
@@ -85,6 +89,7 @@ def test_success_installs_user_config_only_after_root_receipt(staged):
     assert calls[0][-1] == 'apply'
     assert any('--install' in command for command in calls)
     assert json.loads((bundle / 'activation-result.json').read_text())['phase'] == 'applied'
+    assert sum(c[0] == '/usr/bin/dig' for c in calls) == 4
 
 
 def test_check_only_verifies_real_scope_without_authentication_or_mutation(staged, monkeypatch):
@@ -122,6 +127,44 @@ def test_user_install_failure_restores_root_then_exact_user_files(staged, monkey
     assert result['root_state'] == 'restored'
 
 
+def test_failed_final_dns_proof_restores_root_and_user_configuration(staged, monkeypatch):
+    bundle, core, calls, plan_hash = staged
+
+    def failure():
+        assert core.read_text() == 'new-user-corefile\n'
+        raise RuntimeError('final filtering proof failed')
+
+    monkeypatch.setattr(activation, 'verify_dns_behavior', failure)
+    with pytest.raises(RuntimeError, match='final filtering proof failed'):
+        activation.activate(bundle, plan_hash)
+    assert core.read_text() == 'old-user-corefile\n'
+    assert any('rollback' in command for command in calls)
+
+
+def test_final_proof_retries_transient_unfiltered_fallback_then_requires_udp_and_tcp(
+    staged, monkeypatch
+):
+    _, _, calls, _ = staged
+    original = activation.run
+    failed_block = False
+
+    def transient(argv, **kwargs):
+        nonlocal failed_block
+        if 'doubleclick.net' in argv and not failed_block:
+            failed_block = True
+            calls.append(argv)
+            return subprocess.CompletedProcess(
+                argv, 0, ';; status: NOERROR,\nx. 60 IN A 1.2.3.4\n', ''
+            )
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(activation, 'run', transient)
+    activation.verify_dns_behavior()
+    assert failed_block
+    assert len(calls) == 6
+    assert sum('+tcp' in c for c in calls) == 2
+
+
 @pytest.mark.parametrize('receipt', ['PREPARED', 'APPLIED'])
 def test_failed_root_with_recovery_receipt_rolls_back(staged, monkeypatch, receipt):
     bundle, core, calls, plan_hash = staged
@@ -154,6 +197,26 @@ def test_timeout_uses_partial_prepared_receipt_for_root_rollback(staged, monkeyp
     assert any('rollback' in command for command in calls)
     assert json.loads((bundle / 'activation-result.json').read_text())['root_state'] == 'restored'
     assert core.read_text() == 'old-user-corefile\n'
+
+
+def test_failed_root_command_evidence_reaches_user_receipt(staged, monkeypatch):
+    bundle, _, _, plan_hash = staged
+    commands = [{'argv': ['/usr/bin/dig', '@127.0.0.2', 'example.com'], 'exit': 9}]
+    monkeypatch.setattr(
+        activation.subprocess,
+        'run',
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            1,
+            f'PREPARED backup={BACKUP}\nROOT_COMMAND_EVIDENCE={json.dumps(commands)}\n',
+            'DNS readiness failure',
+        ),
+    )
+    with pytest.raises(RuntimeError, match='DNS readiness failure'):
+        activation.activate(bundle, plan_hash)
+    result = json.loads((bundle / 'activation-result.json').read_text())
+    assert result['root_commands'] == commands
+    assert result['root_state'] == 'restored'
 
 
 def test_root_rollback_failure_records_exact_recovery_path(staged, monkeypatch):

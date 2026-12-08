@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -235,6 +236,47 @@ def root_receipt(output: str | bytes | None) -> tuple[str | None, bool]:
     return next(iter(paths), None), any(status == "APPLIED" for status, _ in matches)
 
 
+def verify_dns_behavior() -> None:
+    """Require working resolution and filtering after the user service restart."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            for transport in ([], ["+tcp"]):
+                for name, blocked in (("example.com", False), ("doubleclick.net", True)):
+                    started = time.monotonic()
+                    try:
+                        result = run(
+                            [
+                                "/usr/bin/dig",
+                                *transport,
+                                "+time=2",
+                                "+tries=1",
+                                "+noall",
+                                "+comments",
+                                "+answer",
+                                "@127.0.0.2",
+                                name,
+                                "A",
+                            ],
+                            timeout=4,
+                        )
+                        addresses = re.findall(r"\sIN\s+A\s+([0-9.]+)\s*$", result.stdout, re.M)
+                        if (
+                            "status: NOERROR," not in result.stdout
+                            or not addresses
+                            or blocked != (set(addresses) == {"0.0.0.0"})
+                        ):
+                            raise RuntimeError("Final DNS/filtering proof failed: " + name)
+                    finally:
+                        time.sleep(max(0, 1.01 - (time.monotonic() - started)))
+            return
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Final DNS behavior readiness deadline: " + str(error)
+                ) from error
+
+
 def activate(bundle: Path, expected_plan_sha256: str) -> None:
     if os.geteuid() == 0:
         raise RuntimeError("The activation coordinator must run as the owning user")
@@ -270,6 +312,9 @@ def activate(bundle: Path, expected_plan_sha256: str) -> None:
                 check=False,
             )
             root_stdout = root_result.stdout
+            for line in root_stdout.splitlines():
+                if line.startswith("ROOT_COMMAND_EVIDENCE="):
+                    evidence["root_commands"] = json.loads(line.partition("=")[2])
         except subprocess.TimeoutExpired as error:
             root_stdout = _text(error.output)
             evidence["root_state"] = "unverified"
@@ -295,6 +340,7 @@ def activate(bundle: Path, expected_plan_sha256: str) -> None:
         run(["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.nextlevelapex.coredns"])
         reload_jobs(home)
         run(["/bin/sh", str(source), "--check"], timeout=90)
+        verify_dns_behavior()
         evidence["phase"] = "applied"
     except BaseException as error:
         failures = []

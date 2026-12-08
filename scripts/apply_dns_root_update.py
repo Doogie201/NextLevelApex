@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -248,6 +249,9 @@ class RootUpdate:
         return path.read_bytes()
 
     def _run(self, args: list[str], timeout: int = 15) -> str:
+        started = time.monotonic()
+        # The root-owned interpreter is Python 3.9, which predates datetime.UTC.
+        started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
         result = subprocess.run(
             args,
             text=True,
@@ -262,6 +266,8 @@ class RootUpdate:
         self.evidence.append(
             {
                 "argv": args,
+                "started_at": started_at,
+                "elapsed_seconds": round(time.monotonic() - started, 6),
                 "exit": result.returncode,
                 "stdout": result.stdout,
                 "stderr": result.stderr,
@@ -300,12 +306,45 @@ class RootUpdate:
         if normalized_pf_rules(actual) != normalized_pf_rules(desired):
             raise Refused("live child PF rules differ from the canonical root anchor")
 
-    def verify_job(self) -> None:
+    def verify_job(self, expected_pid: int | None = None) -> None:
         state = self.runner(["/bin/launchctl", "print", JOB])
         if not re.search(r"^\s*state = running\s*$", state, re.M):
             raise Refused("existing root CoreDNS job is not running")
         if BINARY not in state or TARGETS["frontdoor"][0] not in state:
             raise Refused("root CoreDNS job identity is not canonical")
+        if expected_pid is not None and re.findall(r"^\s*pid = ([0-9]+)\s*$", state, re.M) != [
+            str(expected_pid)
+        ]:
+            raise Refused("root CoreDNS job has not reached the reported replacement PID")
+
+    def wait_ready(self, expected_pid: int) -> None:
+        """Liveness can precede socket binding; retry the lost first UDP packet."""
+        deadline = time.monotonic() + 25
+        while True:
+            try:
+                self.verify_job(expected_pid)
+                answer = self.runner(
+                    [
+                        "/usr/bin/dig",
+                        "+time=1",
+                        "+tries=1",
+                        "+noall",
+                        "+comments",
+                        "+answer",
+                        "@127.0.0.2",
+                        "example.com",
+                        "A",
+                    ],
+                    timeout=3,
+                )
+                addresses = re.findall(r"\sIN\s+A\s+([0-9.]+)\s*$", answer, re.M)
+                if "status: NOERROR," not in answer or not addresses or "0.0.0.0" in addresses:
+                    raise Refused("replacement root DNS listener is not ready")
+                return
+            except (Refused, subprocess.TimeoutExpired) as error:
+                if time.monotonic() >= deadline:
+                    raise Refused("root CoreDNS readiness deadline: " + str(error)) from error
+                time.sleep(1.01)
 
     def behavior_proof(self) -> None:
         for transport in ([], ["+tcp"]):
@@ -407,7 +446,10 @@ class RootUpdate:
                 ["/sbin/pfctl", "-a", ANCHOR, "-f", str(self.path(TARGETS["pf_anchor"][0]))]
             )
         if "frontdoor" in keys:
-            self.runner(["/bin/launchctl", "kickstart", "-k", JOB])
+            output = self.runner(["/bin/launchctl", "kickstart", "-k", "-p", JOB])
+            if not re.fullmatch(r"\s*[0-9]+\s*", output) or int(output) <= 1:
+                raise Refused("launchctl did not return one replacement process identity")
+            self.wait_ready(int(output))
 
     def rollback(self) -> None:
         assert self.backup is not None
@@ -507,8 +549,11 @@ class RootUpdate:
                         raise Refused("installed root hash mismatch: " + key)
                 self.behavior_proof()
                 self.journal("applied")
-            except BaseException:
-                self.rollback()
+            except BaseException as error:
+                try:
+                    self.rollback()
+                except BaseException as rollback_error:
+                    raise Refused(f"apply failed: {error}; {rollback_error}") from error
                 raise
         assert self.backup is not None
         return self.backup
@@ -643,6 +688,10 @@ def main(argv: list[str] | None = None) -> None:
                 (json.dumps(update.evidence, indent=2) + "\n").encode(),
                 0o600,
             )
+            # This fixed command set contains public DNS probes and service/PF
+            # state. Return its evidence so an unprivileged caller can diagnose
+            # failures without another privileged log-collection step.
+            print("ROOT_COMMAND_EVIDENCE=" + json.dumps(update.evidence), flush=True)
 
 
 if __name__ == "__main__":

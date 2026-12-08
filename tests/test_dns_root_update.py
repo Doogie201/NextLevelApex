@@ -108,7 +108,9 @@ def transaction(tmp_path: Path, monkeypatch):
             address = "0.0.0.0" if "doubleclick.net" in args else "93.184.216.34"
             return f";; status: NOERROR,\nexample.com. 60 IN A {address}\n"
         if args[:2] == ["/bin/launchctl", "print"]:
-            return f"state = running\n{updater.BINARY}\n{updater.TARGETS['frontdoor'][0]}\n"
+            return f"state = running\npid = 4242\n{updater.BINARY}\n{updater.TARGETS['frontdoor'][0]}\n"
+        if args[:2] == ["/bin/launchctl", "kickstart"]:
+            return "4242\n"
         return ""
 
     encoded = json.dumps(manifest).encode()
@@ -141,7 +143,7 @@ def test_success_changes_only_allowlisted_files_and_preserves_pf_owner(transacti
     for key, (name, _, _) in updater.TARGETS.items():
         assert update.path(name).read_bytes() == after[key]
     assert json.loads((backup / "journal.json").read_text())["status"] == "applied"
-    assert ["/bin/launchctl", "kickstart", "-k", updater.JOB] in calls
+    assert ["/bin/launchctl", "kickstart", "-k", "-p", updater.JOB] in calls
     assert not any(arg in ("-E", "-d", "-X") for cmd in calls for arg in cmd)
     assert not any(cmd[:3] == ["/sbin/pfctl", "-f", "/etc/pf.conf"] for cmd in calls)
     assert update.path(updater.TOKEN).read_bytes() == b"1234\n"
@@ -191,6 +193,67 @@ def test_interrupted_transaction_grants_rollback_its_own_deadline(transaction):
     assert json.loads((update.backup / "journal.json").read_text())["status"] == "rolled_back"
 
 
+def test_restart_waits_for_replacement_pid_and_listener_after_lost_initial_packet(transaction):
+    update, _, _, _ = transaction
+    original = update.runner
+    job_checks = 0
+    udp_checks = 0
+
+    def runner(args, timeout=15):
+        nonlocal job_checks, udp_checks
+        if args[:2] == ["/bin/launchctl", "kickstart"]:
+            return "5151\n"
+        if args[:2] == ["/bin/launchctl", "print"]:
+            job_checks += 1
+            state = original(args, timeout)
+            return state if job_checks == 1 else state.replace("4242", "5151")
+        if args[0] == "/usr/bin/dig":
+            udp_checks += 1
+            if udp_checks == 1:
+                raise updater.Refused("first startup packet was sent before socket binding")
+        return original(args, timeout)
+
+    update.runner = runner
+    update.reload(["frontdoor"])
+    assert job_checks == 3
+    assert udp_checks == 2
+
+
+def test_readiness_deadline_rolls_back_without_accepting_old_process(transaction, monkeypatch):
+    update, before, _, _ = transaction
+    original = update.runner
+    starts = 0
+    elapsed = 0.0
+
+    def monotonic():
+        nonlocal elapsed
+        elapsed += 5
+        return elapsed
+
+    def runner(args, timeout=15):
+        nonlocal starts
+        if args[:2] == ["/bin/launchctl", "kickstart"]:
+            starts += 1
+            return "5151\n" if starts == 1 else "4242\n"
+        return original(args, timeout)
+
+    monkeypatch.setattr(updater.time, "monotonic", monotonic)
+    update.runner = runner
+    with pytest.raises(updater.Refused, match="readiness deadline"):
+        update.apply()
+    assert starts == 2
+    assert_preimage(update, before)
+    assert json.loads((update.backup / "journal.json").read_text())["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("pid_output", ["", "0\n", "123\n456\n", "not a PID\n"])
+def test_restart_rejects_missing_or_ambiguous_replacement_identity(transaction, pid_output):
+    update, _, _, _ = transaction
+    update.runner = lambda args, **kwargs: pid_output
+    with pytest.raises(updater.Refused, match="replacement process identity"):
+        update.reload(["frontdoor"])
+
+
 @pytest.mark.parametrize("failed_key", list(updater.TARGETS))
 def test_failed_atomic_swap_restores_every_exact_preimage(transaction, failed_key):
     update, before, _, _ = transaction
@@ -227,7 +290,7 @@ def test_failed_filtering_postcondition_restores_files_and_service(transaction):
     with pytest.raises(updater.Refused, match="filtering failed"):
         update.apply()
     assert_preimage(update, before)
-    assert calls.count(["/bin/launchctl", "kickstart", "-k", updater.JOB]) == 2
+    assert calls.count(["/bin/launchctl", "kickstart", "-k", "-p", updater.JOB]) == 2
 
 
 def test_root_preimage_drift_is_refused_before_backup_or_service_mutation(transaction):

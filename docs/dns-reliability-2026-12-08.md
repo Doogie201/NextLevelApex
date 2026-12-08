@@ -110,6 +110,16 @@ The cutover supervisor also rechecks authenticated completion after group exit.
 A deterministic regression proves a command that publishes status during the
 liveness check preserves its exit status and still drains descendants.
 
+The first live root-update attempt restored all four exact preimages after its
+initial post-restart UDP probe timed out. Its rollback immediately repeated that
+probe and also reported failure, even though later independent DNS/PF checks
+passed. A separate high-port run with the pinned root binary and real upstreams
+reproduced the lost initial startup query followed by successful UDP/TCP answers.
+The updater now requests launchd's replacement PID and waits up to 25 seconds for
+that process and a positive DNS response before running final behavior checks.
+Rollback uses the same readiness gate. Command evidence now includes timestamps
+and elapsed time and is returned to the user receipt for failure diagnosis.
+
 ## Dependency security maintenance
 
 The dashboard audit originally reported 24 advisories, including four critical.
