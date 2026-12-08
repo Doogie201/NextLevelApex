@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "dns_root_update", ROOT / "scripts/apply_dns_root_update.py"
+)
+assert SPEC and SPEC.loader
+updater = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(updater)
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest_fixture() -> tuple[dict, dict[str, bytes], dict[str, bytes]]:
+    policy = updater.PF_POLICY.encode()
+    before = {
+        "frontdoor": b"# original root Corefile\n",
+        "pf_anchor": b"# original anchor\n" + policy + b"\n",
+        "pf_guard": b"#!/bin/sh\n# original guard\n",
+        "pf_enable": b"#!/bin/sh\n# original enable guard\n",
+    }
+    after = {
+        "frontdoor": (ROOT / "assets/coredns/Corefile-frontdoor").read_bytes(),
+        "pf_anchor": b"# corrected explanatory comments\n" + policy + b"\n",
+        "pf_guard": b"#!/bin/sh\nexpected_policy='" + policy + b"'\ntrue\n",
+        "pf_enable": b"#!/bin/sh\nexpected_policy='" + policy + b"'\ntrue\n",
+    }
+    manifest = {
+        "version": 1,
+        "installer_sha256": digest(b"installer"),
+        "files": {
+            key: {
+                "target": name,
+                "mode": mode,
+                "asset": asset,
+                "before_sha256": digest(before[key]),
+                "after_sha256": digest(after[key]),
+            }
+            for key, (name, mode, asset) in updater.TARGETS.items()
+        },
+        "protected": {name: digest(b"protected\n") for name in updater.PROTECTED},
+    }
+    return manifest, before, after
+
+
+@pytest.fixture
+def transaction(tmp_path: Path, monkeypatch):
+    manifest, before, after = manifest_fixture()
+    for key, (name, mode, _) in updater.TARGETS.items():
+        path = tmp_path / name.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(before[key])
+        path.chmod(mode)
+    for name in updater.PROTECTED:
+        path = tmp_path / name.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"protected\n")
+        path.chmod(0o644)
+    for name, data, mode in (
+        (updater.BINARY, b"binary", 0o555),
+        (updater.TOKEN, b"1234\n", 0o600),
+        (updater.LOCK, b"", 0o600),
+    ):
+        path = tmp_path / name.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+    backup = tmp_path / updater.BACKUPS.lstrip("/")
+    backup.mkdir(parents=True, exist_ok=True)
+    backup.chmod(0o700)
+    monkeypatch.setattr(updater, "BINARY_SHA256", digest(b"binary"))
+    monkeypatch.setattr(updater.time, "sleep", lambda _: None)
+    calls = []
+    expanded = "\n".join(
+        line.replace("{ tcp udp }", protocol).replace("port ", "port = ")
+        for line in updater.PF_POLICY.splitlines()
+        for protocol in ("tcp", "udp")
+    )
+
+    def runner(args, timeout=15):
+        calls.append(args)
+        if args[:3] == ["/sbin/pfctl", "-s", "info"]:
+            return "Status: Enabled\nmemory 1030\n"
+        if args[:3] == ["/sbin/pfctl", "-s", "References"]:
+            return "Token: 1234\n"
+        if "-vnf" in args or "-sr" in args:
+            return expanded
+        if args[0] == "/usr/bin/dig":
+            address = "0.0.0.0" if "doubleclick.net" in args else "93.184.216.34"
+            return f";; status: NOERROR,\nexample.com. 60 IN A {address}\n"
+        if args[:2] == ["/bin/launchctl", "print"]:
+            return f"state = running\n{updater.BINARY}\n{updater.TARGETS['frontdoor'][0]}\n"
+        return ""
+
+    encoded = json.dumps(manifest).encode()
+    update = updater.RootUpdate(
+        manifest,
+        after,
+        encoded,
+        digest(encoded),
+        root=tmp_path,
+        runner=runner,
+        owner=os.getuid(),
+        group=os.getgid(),
+    )
+    return update, before, after, calls
+
+
+def assert_preimage(update, before):
+    for key, (name, mode, _) in updater.TARGETS.items():
+        path = update.path(name)
+        assert path.read_bytes() == before[key]
+        assert path.stat().st_mode & 0o777 == mode
+    for name in updater.PROTECTED:
+        assert update.path(name).read_bytes() == b"protected\n"
+    assert update.path(updater.TOKEN).read_bytes() == b"1234\n"
+
+
+def test_success_changes_only_allowlisted_files_and_preserves_pf_owner(transaction):
+    update, _, after, calls = transaction
+    backup = update.apply()
+    for key, (name, _, _) in updater.TARGETS.items():
+        assert update.path(name).read_bytes() == after[key]
+    assert json.loads((backup / "journal.json").read_text())["status"] == "applied"
+    assert ["/bin/launchctl", "kickstart", "-k", updater.JOB] in calls
+    assert not any(arg in ("-E", "-d", "-X") for cmd in calls for arg in cmd)
+    assert not any(cmd[:3] == ["/sbin/pfctl", "-f", "/etc/pf.conf"] for cmd in calls)
+    assert update.path(updater.TOKEN).read_bytes() == b"1234\n"
+
+
+@pytest.mark.parametrize("failed_key", list(updater.TARGETS))
+def test_failed_atomic_swap_restores_every_exact_preimage(transaction, failed_key):
+    update, before, _, _ = transaction
+    original = update.atomic_write
+    failed = False
+
+    def inject(path, data, mode):
+        nonlocal failed
+        if not failed and path == update.path(updater.TARGETS[failed_key][0]):
+            failed = True
+            raise OSError("injected target write failure")
+        return original(path, data, mode)
+
+    update.atomic_write = inject
+    with pytest.raises(OSError, match="injected"):
+        update.apply()
+    assert_preimage(update, before)
+    assert json.loads((update.backup / "journal.json").read_text())["status"] == "rolled_back"
+
+
+def test_failed_filtering_postcondition_restores_files_and_service(transaction):
+    update, before, _, calls = transaction
+    original = update.behavior_proof
+    count = 0
+
+    def fail_after_swap():
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise updater.Refused("filtering failed")
+        return original()
+
+    update.behavior_proof = fail_after_swap
+    with pytest.raises(updater.Refused, match="filtering failed"):
+        update.apply()
+    assert_preimage(update, before)
+    assert calls.count(["/bin/launchctl", "kickstart", "-k", updater.JOB]) == 2
+
+
+def test_root_preimage_drift_is_refused_before_backup_or_service_mutation(transaction):
+    update, _, _, calls = transaction
+    update.path(updater.TARGETS["frontdoor"][0]).write_bytes(b"unrelated edit")
+    with pytest.raises(updater.Refused, match="preimage changed"):
+        update.apply()
+    assert update.backup is None
+    assert not any("kickstart" in cmd or "-f" in cmd for cmd in calls)
+
+
+def test_symlinked_root_target_is_refused(transaction):
+    update, _, _, _ = transaction
+    path = update.path(updater.TARGETS["frontdoor"][0])
+    target = path.with_name("unrelated")
+    path.rename(target)
+    path.symlink_to(target)
+    with pytest.raises(updater.Refused, match="unsafe root file"):
+        update.apply()
+    assert target.read_bytes() == b"# original root Corefile\n"
+
+
+def test_manifest_cannot_expand_privileged_write_scope():
+    manifest, _, _ = manifest_fixture()
+    manifest["files"]["frontdoor"]["target"] = "/etc/sudoers"
+    encoded = json.dumps(manifest).encode()
+    with pytest.raises(updater.Refused, match="outside the allowlist"):
+        updater.parse_manifest(encoded, digest(encoded))
+
+
+def test_duplicate_manifest_keys_and_unreviewed_digest_are_refused():
+    with pytest.raises(updater.Refused, match="duplicate JSON key"):
+        encoded = b'{"version":1,"version":1}'
+        updater.parse_manifest(encoded, digest(encoded))
+    with pytest.raises(updater.Refused, match="reviewed SHA-256"):
+        updater.parse_manifest(b"{}", "0" * 64)
+
+
+def test_stored_backup_restores_exact_preimage_and_rejects_wrong_installer(transaction):
+    update, before, _, _ = transaction
+    backup = update.apply()
+    canonical = updater.BACKUPS + "/" + backup.name
+    with pytest.raises(updater.Refused, match="installer differs"):
+        updater.restore_backup(
+            canonical,
+            update.manifest_hash,
+            b"wrong",
+            root=update.root,
+            runner=update.runner,
+            owner=os.getuid(),
+            group=os.getgid(),
+        )
+    updater.restore_backup(
+        canonical,
+        update.manifest_hash,
+        b"installer",
+        root=update.root,
+        runner=update.runner,
+        owner=os.getuid(),
+        group=os.getgid(),
+    )
+    assert_preimage(update, before)
+    assert json.loads((backup / "journal.json").read_text())["status"] == "rolled_back"
+
+
+def test_rollback_path_cannot_escape_root_private_backup_set():
+    with pytest.raises(updater.Refused, match="canonical root-private backup"):
+        updater.restore_backup("/tmp/attacker", "0" * 64, b"installer")

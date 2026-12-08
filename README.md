@@ -26,15 +26,14 @@ The authoritative local-device DNS path for this Mac is:
 macOS resolver 127.0.0.2:53
   -> root-owned CoreDNS front door
        -> user CoreDNS 127.0.0.1:15053
-            -> primary: Pi-hole 127.0.0.1:53053
+            -> Pi-hole-only primary: 192.168.64.2:53
                  -> host.docker.internal#5053 -> DNSCrypt Proxy 127.0.0.1:5053
-            -> transport fallback: DNSCrypt Proxy 127.0.0.1:5053
        -> direct DNSCrypt fallback 127.0.0.1:5053
             -> pinned Cloudflare DoH servers
        -> independent root fallback: Cloudflare DNS-over-TLS
             -> tls://1.1.1.1, tls://1.0.0.1 with SNI cloudflare-dns.com
 
-Pi-hole also remains published at 192.168.64.2:53 for the Colima-reachable path.
+Pi-hole also publishes the optional loopback relay at 127.0.0.1:53053.
 ```
 
 The canonical orchestrator entrypoint for that stack is the `DNS Stack Setup` task.
@@ -53,8 +52,8 @@ Supporting assumptions encoded in the repo:
 - Apple peer discovery remains outside the DNS privacy control plane: PF matches unicast DNS ports only (external port 53 and dedicated loopback backend ports 15053/5053), never Bonjour/mDNS UDP 5353 or its IPv4/IPv6 multicast groups, and the watchdogs never mutate `awdl`/`llw`/`p2p` interfaces or signal/restart Apple discovery daemons. macOS `.local` `options: mdns` resolvers remain valid and do not veto repair; a resolver bound to a VPN/tunnel interface still does.
 - Pi-hole currently retains its `dns.specialDomains.iCloudPrivateRelay=true` default, so `mask.icloud.com` and `mask-h2.icloud.com` are intentionally NXDOMAIN and iCloud Private Relay is unavailable through the filtered path. This does not block local Bonjour/Continuity, but changing it would allow an Apple encrypted path to bypass Pi-hole and therefore requires explicit user authorization.
 - A separate root-owned `com.nextlevelapex.dns-pf-enable` one-shot owner keeps a validated `pfctl -E` reference across Colima loss. It serializes acquisition with a kernel lock, records the active decimal token in root-only `/var/run/com.nextlevelapex.dns-pf.token`, and refuses ownership unless the on-disk main attachment and exact live child policy are already proven. This is required because Apple loads `/etc/pf.conf` at boot without enabling PF.
-- CoreDNS 1.14.6 uses sequential upstreams: Pi-hole on `127.0.0.1:53053` first, then DNSCrypt Proxy on `127.0.0.1:5053`.
-- The root front door advances from the high-port CoreDNS backend to direct DNSCrypt, then to fixed-IP Cloudflare DNS-over-TLS, on transport failure or SERVFAIL. The final bounded stage is independent of Colima, Pi-hole, user CoreDNS, dnscrypt-proxy, and system DNS discovery; NXDOMAIN, REFUSED, and successful block answers remain authoritative at the stage that returns them.
+- User CoreDNS 1.14.6 forwards only to Pi-hole at `192.168.64.2:53` over TCP. The root front door owns fallback selection, with bounded transport attempts, health checks and connection reuse.
+- The root front door advances from the high-port CoreDNS backend to direct DNSCrypt, then to fixed-IP Cloudflare DNS-over-TLS, on transport failure, SERVFAIL or rate-limit REFUSED. The final bounded stage is independent of Colima, Pi-hole, user CoreDNS, dnscrypt-proxy, and system DNS discovery; NXDOMAIN and successful block answers remain authoritative at the stage that returns them.
 - Neither CoreDNS layer caches responses. Recovery therefore returns immediately to the preferred filtered path without retaining fallback answers.
 - `192.168.64.2` is the canonical Pi-hole/Colima bridge IP; Pi-hole additionally publishes DNS over both UDP and TCP on loopback port `53053`.
 - Pi-hole runs from a pinned image reference.
@@ -64,6 +63,8 @@ Supporting assumptions encoded in the repo:
 - Local Unbound is not part of the canonical single-device path and should not remain installed on this Mac.
 - Backup LaunchAgent artifacts such as `~/Library/LaunchAgents/com.local.doh.plist.bak` are non-authoritative drift and should not remain on disk.
 - Legacy Unbound-based files under `docker/unbound/` and `tests/stack-sanity.sh` are quarantined reference-only artifacts, not supported control paths for this Mac.
+
+The [December reliability runbook](docs/dns-reliability-2026-12-08.md) distinguishes deployed changes from prepared updates and the native candidate. After changing canonical PF/CoreDNS assets, run `poetry run python scripts/sync_dns_contracts.py --write`; CI requires `--check` to pass.
 
 ### Fresh-Machine DNSCrypt Proxy Bootstrap
 

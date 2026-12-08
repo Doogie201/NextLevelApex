@@ -30,7 +30,7 @@ FRONTDOOR_BIN="${FRONTDOOR_ROOT}/coredns"
 FRONTDOOR_CONFIG="${FRONTDOOR_ROOT}/Corefile"
 FRONTDOOR_LOG="/Library/Logs/NextLevelApex/coredns-frontdoor.log"
 FRONTDOOR_BIN_SHA256="b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
-FRONTDOOR_CONFIG_SHA256="6a748e43107abdbf9b16338a9af1579a2c1ec97b8007d500b0e48a179c6bb015"
+FRONTDOOR_CONFIG_SHA256="3dafa298f24e6aa97d11e4970b92b3bd188bede11c371e3e035ebeed3989be98"
 LOOPBACK_ALIAS_LABEL="com.nextlevelapex.lo0-alias"
 LOOPBACK_ALIAS_PLIST="/Library/LaunchDaemons/${LOOPBACK_ALIAS_LABEL}.plist"
 COREDNS_ADDRESS="127.0.0.1"
@@ -64,17 +64,17 @@ FILTER_PROBE_DOMAIN="doubleclick.net"
 PIHOLE_PASSWORD_FILE="$HOME/.config/nextlevelapex/pihole_admin_password"
 PF_ANCHOR="com.nextlevelapex.dns"
 PF_ANCHOR_FILE="/etc/pf.anchors/${PF_ANCHOR}"
-PF_ANCHOR_SHA256="e561ed52c5f8278aafa4adc0f0a6e723afad062e033e291db2fcee16d2df798e"
+PF_ANCHOR_SHA256="0cffd4b9cfcc695f6f2ed40b514268e41930d705ee1cf8448e3b8f46946fd260"
 PF_CONFIG="/etc/pf.conf"
 PF_GUARD_LABEL="com.nextlevelapex.dns-pf"
 PF_GUARD_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
-PF_GUARD_SCRIPT_SHA256="a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
+PF_GUARD_SCRIPT_SHA256="00bed6818ef8fb24fb40fb1b4f560be72b50bd51026d3ba5d9680d43448d8997"
 PF_GUARD_PLIST="/Library/LaunchDaemons/${PF_GUARD_LABEL}.plist"
 PF_GUARD_PLIST_SHA256="ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_GUARD_LOG="/Library/Logs/NextLevelApex/dns-pf.log"
 PF_ENABLE_LABEL="com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_SCRIPT_SHA256="bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
+PF_ENABLE_SCRIPT_SHA256="abc570fd567703c7ef3424f0f58a19d628f42aa6860a0b5a624f1afc511abb62"
 PF_ENABLE_PLIST="/Library/LaunchDaemons/${PF_ENABLE_LABEL}.plist"
 PF_ENABLE_PLIST_SHA256="a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_LOG="/Library/Logs/NextLevelApex/dns-pf-enable.log"
@@ -862,28 +862,37 @@ errors
 forward . 127.0.0.1:15053 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 4
 read_timeout 1s
-expire 0s
-next SERVFAIL
+expire 10s
+next SERVFAIL REFUSED
 }
 forward . 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 3
 read_timeout 1s
-expire 0s
-next SERVFAIL
+expire 10s
+next SERVFAIL REFUSED
 }
 forward . tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 2
 read_timeout 1s
-expire 0s
+expire 10s
 }
 }"
   [ "$actual" = "$expected" ]
@@ -1087,12 +1096,15 @@ test_coredns_config() {
   expected=".:15053 {
 bind 127.0.0.1
 errors
-forward . 192.168.64.2:53 127.0.0.1:5053 {
+forward . 192.168.64.2:53 {
 policy sequential
-max_fails 0
-max_connect_attempts 2
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
+max_connect_attempts 1
 read_timeout 1s
-expire 0s
+expire 10s
 }
 }"
   [ "$actual" = "$expected" ]
@@ -1592,10 +1604,10 @@ test_pf_source_exact() {
     sha256_is_exact "$PF_ANCHOR_FILE" "$PF_ANCHOR_SHA256" &&
     root_owned_not_writable_by_others "$PF_CONFIG" || return 1
   actual="$(normalize_pf_source "$PF_ANCHOR_FILE")"
-  expected="pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 keep state (if-bound)
+  expected="pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 no state
+pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 no state
 block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53
 block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53"
   [ "$actual" = "$expected" ] && test_pf_config_attachments
@@ -2060,7 +2072,7 @@ volume|pihole_dnsmasq_data|/etc/dnsmasq.d|true"
     [ "$ipc_mode" = "private" ] &&
     [ -z "$userns_mode" ] &&
     [ "$cgroupns_mode" = "private" ] &&
-    [ "$extra_hosts" = "null" ] &&
+    [ "$extra_hosts" = '["host.docker.internal:192.168.5.2"]' ] &&
     [ "$dns_override" = "[]" ] &&
     [ "$dns_search" = "[]" ] &&
     [ "$dns_options" = "[]" ] &&
@@ -2089,6 +2101,27 @@ test_pihole_identity() {
   fi
   output="$(docker_colima exec "$container_id" dig +time=2 +tries=1 +short @127.0.0.1 -p 53 version.bind CH TXT 2>/dev/null || true)"
   printf '%s' "$output" | grep -Fq 'dnsmasq-pi-hole'
+}
+
+test_pihole_internal_dns() {
+  local container_id="$1"
+  local transport output probe_rc
+  local -a transport_args
+
+  # Probe the listener inside the container without its encrypted upstream or
+  # the VM bridge. Only dig's explicit no-response exit proves local DNS failure;
+  # Docker/exec errors, deadlines, and unexpected identities remain unproven.
+  for transport in udp tcp; do
+    transport_args=()
+    [ "$transport" = "tcp" ] && transport_args=(+tcp)
+    output="$(docker_colima exec "$container_id" dig "${transport_args[@]}" \
+      +time=2 +tries=1 +short @127.0.0.1 -p 53 version.bind CH TXT 2>/dev/null)"
+    probe_rc=$?
+    [ "$probe_rc" -eq 9 ] && return 1
+    [ "$probe_rc" -eq 0 ] || return 2
+    printf '%s' "$output" | grep -Fq 'dnsmasq-pi-hole' || return 2
+  done
+  return 0
 }
 
 test_pihole_contract() {
@@ -2122,9 +2155,9 @@ test_system_pihole_correlation() {
   probe_name="nlx-selfheal-$(date +%s)-$$.example.com"
   dscacheutil -q host -a name "$probe_name" >/dev/null 2>&1 || true
   for _ in {1..5}; do
-    entries="$(docker_colima exec "$container_id" grep -F "$probe_name" /var/log/pihole/pihole.log 2>/dev/null || true)"
-    if printf '%s\n' "$entries" | grep -Fq "query[A] ${probe_name} from" &&
-       printf '%s\n' "$entries" | grep -Fq "forwarded ${probe_name} to"; then
+    entries="$(docker_colima exec "$container_id" grep -aF "$probe_name" /var/log/pihole/pihole.log 2>/dev/null || true)"
+    if printf '%s\n' "$entries" | grep -aFq "query[A] ${probe_name} from" &&
+       printf '%s\n' "$entries" | grep -aFq "forwarded ${probe_name} to"; then
       return 0
     fi
     bounded_sleep 1 || return 1
@@ -2378,7 +2411,7 @@ repair_orphaned_vz() {
 
 prepare_pihole_mutation_target() {
   local mode="$1"
-  local running health path_broken=false
+  local running health internal_dns_rc
 
   pihole_mutation_id="$(pihole_container_id_by_name)" || return 1
   test_pihole_static_contract "$pihole_mutation_id" || return 1
@@ -2397,17 +2430,15 @@ prepare_pihole_mutation_target() {
       ;;
     pihole_unhealthy)
       [ "$running" = "true" ] && [ "$health" = "unhealthy" ] || return 1
+      test_pihole_internal_dns "$pihole_mutation_id"
+      internal_dns_rc=$?
+      [ "$internal_dns_rc" -eq 1 ] || return 1
       ;;
     pihole_path_unhealthy)
       [ "$running" = "true" ] && [ "$health" = "healthy" ] || return 1
-      if ! test_pihole_contract "$pihole_mutation_id"; then
-        path_broken=true
-      elif ! test_system_pihole_correlation "$pihole_mutation_id"; then
-        path_broken=true
-      elif ! test_pihole_filtering; then
-        path_broken=true
-      fi
-      $path_broken || return 1
+      test_pihole_internal_dns "$pihole_mutation_id"
+      internal_dns_rc=$?
+      [ "$internal_dns_rc" -eq 1 ] || return 1
       ;;
     *)
       return 1
@@ -2419,7 +2450,7 @@ prepare_pihole_mutation_target() {
 classify_repair_mode() {
   local colima_status_ready=false
   local docker_status_ready=false
-  local colima_list lima_list pihole_health pihole_id pihole_running
+  local colima_list lima_list pihole_health pihole_id pihole_running internal_dns_rc
 
   colima_bounded status >/dev/null 2>&1 && colima_status_ready=true
   docker_colima info >/dev/null 2>&1 && docker_status_ready=true
@@ -2447,21 +2478,38 @@ classify_repair_mode() {
       return 0
     fi
     pihole_health="$(docker_colima inspect "$pihole_id" --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null || true)"
-    if [ "$pihole_health" = "unhealthy" ]; then
-      printf '%s' "pihole_unhealthy"
+    test_pihole_internal_dns "$pihole_id"
+    internal_dns_rc=$?
+    if [ "$internal_dns_rc" -eq 1 ]; then
+      if [ "$pihole_health" = "unhealthy" ]; then
+        printf '%s' "pihole_unhealthy"
+      elif [ "$pihole_health" = "healthy" ]; then
+        # Retain the existing bounded budget for a healthy container whose
+        # own DNS listener failed. External path checks cannot select it.
+        printf '%s' "pihole_path_unhealthy"
+      else
+        printf '%s' "pihole_internal_unproven"
+      fi
+      return 0
+    elif [ "$internal_dns_rc" -ne 0 ]; then
+      printf '%s' "pihole_internal_unproven"
+      return 0
+    fi
+    if [ "$pihole_health" != "healthy" ]; then
+      printf '%s' "pihole_healthcheck_unproven"
       return 0
     fi
     if [ "$pihole_health" = "healthy" ]; then
       if ! test_pihole_contract "$pihole_id"; then
-        printf '%s' "pihole_path_unhealthy"
+        printf '%s' "pihole_bridge_unproven"
         return 0
       fi
       if ! test_system_pihole_correlation "$pihole_id"; then
-        printf '%s' "pihole_path_unhealthy"
+        printf '%s' "system_correlation_unproven"
         return 0
       fi
       if ! test_pihole_filtering; then
-        printf '%s' "pihole_path_unhealthy"
+        printf '%s' "filtering_unproven"
         return 0
       fi
     fi
@@ -2808,7 +2856,7 @@ run_worker() {
           "Pi-hole path or filtering failure, immutable specification, or exact container identity changed immediately before bounded restart; no container mutation was attempted and encrypted fallback remains active" 0
       fi
       run_repair_mutation "$repair_mode" \
-        "bounded restart of exact running Pi-hole container after UDP/TCP, persisted-upstream, system-correlation, or deterministic-filtering failure" \
+        "bounded restart of exact running Pi-hole container after proven in-container DNS failure" \
         docker_colima restart "$pihole_mutation_id"
       action_rc=$?
       if ! $MUTATION_ATTEMPT_COMMITTED; then
@@ -3071,6 +3119,12 @@ if [ "$repair_mode" = "not_applicable" ]; then
   result_and_exit "fallback_safe_repair_failed" \
     "Colima state is not safely repairable automatically; encrypted fallback remains active" 0
 fi
+case "$repair_mode" in
+  pihole_internal_unproven|pihole_healthcheck_unproven|pihole_bridge_unproven|system_correlation_unproven|filtering_unproven)
+    result_and_exit "fallback_safe_repair_failed" \
+      "observation=${repair_mode}; Pi-hole local DNS failure was not proven, so no container restart is authorized; encrypted fallback remains active" 0
+    ;;
+esac
 
 capture_command "colima_status_before" colima_bounded status --json
 capture_command "colima_list_before" colima_bounded list --json

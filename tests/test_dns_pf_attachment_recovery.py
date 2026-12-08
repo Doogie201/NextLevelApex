@@ -1,9 +1,10 @@
 """Execute the production transaction against a file-backed PF test double."""
-from pathlib import Path
+
 import os
+import shlex
 import subprocess
 import sys
-import shlex
+from pathlib import Path
 
 import pytest
 
@@ -60,7 +61,9 @@ elif a[:2] == ["-R", "-f"]:
     with (p/"mutations").open("a") as f: f.write("filter-load\\n")
 else: sys.exit(99)
 ''')
-    (tmp_path / "stat").write_text('#!/bin/sh\nif [ -d "$3" ]; then echo root:wheel:700; else echo root:wheel:600; fi\n')
+    (tmp_path / "stat").write_text(
+        '#!/bin/sh\nif [ -d "$3" ]; then echo root:wheel:700; else echo root:wheel:600; fi\n'
+    )
     (tmp_path / "install").write_text('#!/bin/sh\n/bin/cp "$7" "$8"\n')
     for name in ("pfctl", "stat", "install"):
         (tmp_path / name).chmod(0o755)
@@ -88,9 +91,14 @@ validate_root_file() { [ -f "$1" ] && [ ! -L "$1" ] || fail unsafe; }
     (tmp_path / "run.sh").write_text(harness)
 
     def run(**env):
-        return subprocess.run(["/bin/sh", str(tmp_path / "run.sh")],
-                              env={**os.environ, "PF_TEST": str(tmp_path), **env},
-                              capture_output=True, text=True, timeout=8)
+        return subprocess.run(
+            ["/bin/sh", str(tmp_path / "run.sh")],
+            env={**os.environ, "PF_TEST": str(tmp_path), **env},
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+
     return tmp_path, run
 
 
@@ -99,7 +107,9 @@ def test_missing_repaired_and_repeat_is_noop(recovery):
     result = run()
     assert result.returncode == 0, result.stderr
     assert (p / "main").read_text().replace(
-        'anchor "com.nextlevelapex.dns"\nload anchor "com.nextlevelapex.dns" from "/etc/pf.anchors/com.nextlevelapex.dns"\n', "") == STOCK
+        'anchor "com.nextlevelapex.dns"\nload anchor "com.nextlevelapex.dns" from "/etc/pf.anchors/com.nextlevelapex.dns"\n',
+        "",
+    ) == STOCK
     assert (p / "filter").read_text().replace('anchor "com.nextlevelapex.dns" all\n', "") == LIVE
     assert (p / "nat").read_text() == NAT
     before = {x.name: x.read_bytes() for x in (p / "backup").iterdir()}
@@ -108,14 +118,17 @@ def test_missing_repaired_and_repeat_is_noop(recovery):
     assert before == {x.name: x.read_bytes() for x in (p / "backup").iterdir()}
 
 
-@pytest.mark.parametrize("target,extra", [
-    ("main", 'anchor "com.nextlevelapex.dns"\n'),
-    ("main", 'anchor "vpn"\n'),
-    ("filter", 'anchor "vpn" all\n'),
-    ("filter", 'anchor "com.nextlevelapex.dns" all\n'),
-    ("child", 'block all\n'),
-    ("childnat", 'nat on en0 all -> 1.2.3.4\n'),
-])
+@pytest.mark.parametrize(
+    "target,extra",
+    [
+        ("main", 'anchor "com.nextlevelapex.dns"\n'),
+        ("main", 'anchor "vpn"\n'),
+        ("filter", 'anchor "vpn" all\n'),
+        ("filter", 'anchor "com.nextlevelapex.dns" all\n'),
+        ("child", 'block all\n'),
+        ("childnat", 'nat on en0 all -> 1.2.3.4\n'),
+    ],
+)
 def test_ambiguous_input_refused_without_mutation(recovery, target, extra):
     p, run = recovery
     with (p / target).open("a") as f:
@@ -166,14 +179,21 @@ def test_disk_only_loss_does_not_reload_main_filter(recovery):
     assert (p / "mutations").read_text() == "filter-load\n"
 
 
-@pytest.mark.parametrize("state,expected", [
-    ("missing", "missing"), ("badconfig", "configuration-mismatch"),
-    ("failed", "loaded-but-failing"), ("running_failed", "loaded-but-failing"),
-    ("healthy", "ok"),
-])
+@pytest.mark.parametrize(
+    "state,expected",
+    [
+        ("missing", "missing"),
+        ("badconfig", "configuration-mismatch"),
+        ("failed", "loaded-but-failing"),
+        ("running_failed", "loaded-but-failing"),
+        ("healthy", "ok"),
+    ],
+)
 def test_health_guard_classification(tmp_path, state, expected):
     health = (ROOT / "assets/bin/dns-stack-healthcheck.sh").read_text()
-    function = health.split("test_pf_guard() {", 1)[1].split("\ntest_pf_enable_token_reference()", 1)[0]
+    function = health.split("test_pf_guard() {", 1)[1].split(
+        "\ntest_pf_enable_token_reference()", 1
+    )[0]
     program = tmp_path / "guard"
     program.touch(mode=0o700)
     loaded = f'''path = {tmp_path}/guard.plist
@@ -206,5 +226,7 @@ test_pf_guard() {{{function}
 test_pf_guard
 printf '%s\\n' "$PF_GUARD_REASON"
 '''
-    result = subprocess.run(["/bin/zsh", "-f", "-c", script], capture_output=True, text=True, timeout=5)
+    result = subprocess.run(
+        ["/bin/zsh", "-f", "-c", script], capture_output=True, text=True, timeout=5
+    )
     assert result.stdout.strip() == expected, result.stderr

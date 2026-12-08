@@ -16,23 +16,21 @@ def _rules(path: Path) -> list[str]:
 
 def test_policy_is_one_fixed_no_rdr_frontdoor_contract() -> None:
     expected = [
-        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 "
-        "keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, "
-        "udp.first 8, udp.single 8, udp.multiple 8)",
-        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 "
-        "keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, "
-        "udp.first 8, udp.single 8, udp.multiple 8)",
-        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 "
-        "keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, "
-        "udp.first 8, udp.single 8, udp.multiple 8)",
-        "pass out quick on bridge100 inet proto { tcp udp } from any to "
-        "192.168.64.2 port 53 keep state (if-bound)",
+        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 no state",
+        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 no state",
+        "pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 no state",
+        "pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 no state",
         "block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53",
         "block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53",
     ]
 
     assert _rules(CANONICAL) == expected
-    assert _rules(COMPATIBILITY) == expected
+    # The retired file is archival data, never a second runtime policy.
+    consumers = [
+        *(ROOT / "assets/bin").glob("*.sh"),
+        ROOT / "nextlevelapex/tasks/dns_stack_runtime.py",
+    ]
+    assert all("com.nextlevelapex.dns-fallback" not in path.read_text() for path in consumers)
     assert not any(rule.startswith(("rdr ", "nat ", "binat ")) for rule in expected)
 
 

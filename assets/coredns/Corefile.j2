@@ -1,21 +1,21 @@
-# NextLevelApex managed local DNS failover front.
+# NextLevelApex managed Pi-hole-only user front.
 #
-# CoreDNS tries Pi-hole first and uses DNSCrypt Proxy only when the exchange
-# fails at the network/transport layer. This user-plane front does not
-# reinterpret DNS response codes. The root-owned 127.0.0.2 front door separately
-# advances a systemic SERVFAIL through bounded DNSCrypt and fixed-IP DoT stages.
+# This service preserves Pi-hole responses without adding another fallback
+# chain. The root-owned 127.0.0.2 front door owns DNSCrypt and fixed-IP DoT
+# recovery, including Pi-hole rate-limit REFUSED responses. TCP and connection
+# reuse reduce local UDP pressure and connection churn.
 # PF is a static no-rdr layer; it never redirects or switches this front.
 .:{{ LISTEN_PORT }} {
     bind {{ LISTEN_ADDRESS }}
     errors
-    forward . {{ PIHOLE_UPSTREAM }} {{ DNSCRYPT_UPSTREAM }} {
+    forward . {{ PIHOLE_UPSTREAM }} {
         policy sequential
-        # Keep both ordered upstreams eligible on every request so recovery
-        # returns to Pi-hole immediately, without a stale health-eviction
-        # window. Transport errors still advance to DNSCrypt.
-        max_fails 0
-        max_connect_attempts 2
+        force_tcp
+        max_fails 1
+        health_check 1s
+        failfast_all_unhealthy_upstreams
+        max_connect_attempts 1
         read_timeout 1s
-        expire 0s
+        expire 10s
     }
 }

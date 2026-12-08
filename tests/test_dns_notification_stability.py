@@ -3,15 +3,14 @@
 import subprocess
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_degraded_flapping_is_bounded_but_escalation_and_recovery_notify(tmp_path):
     source = (ROOT / "assets/bin/dns-stack-healthcheck.sh").read_text()
-    function = "notify_user()" + source.split("notify_user()", 1)[1].split(
-        "process_start_epoch()", 1
-    )[0]
+    function = (
+        "notify_user()" + source.split("notify_user()", 1)[1].split("process_start_epoch()", 1)[0]
+    )
     harness = r'''
 set -eu
 STATE_FILE="$1/state"
@@ -42,5 +41,9 @@ notify_user encrypted_fallback new-incident message
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        "fallback", "failure", "reminder", "recovered", "new-incident"
+        "fallback",
+        "failure",
+        "reminder",
+        "recovered",
+        "new-incident",
     ]

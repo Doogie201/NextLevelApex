@@ -3,34 +3,48 @@
 .:53 {
     bind 127.0.0.2
     errors
-    # The first hop preserves authoritative filtering answers. Each block also
-    # carries its later stages so transport errors advance sequentially; next
-    # advances only actual SERVFAIL responses. The final stage is independent
-    # of every user service and uses fixed-IP Cloudflare DNS-over-TLS with SNI.
+    # This root service owns fallback; the user service forwards only to Pi-hole.
+    # Preserve NOERROR blocking answers and NXDOMAIN. SERVFAIL and rate-limit
+    # REFUSED responses advance to the next stage. Each stage also lists later
+    # endpoints because a transport error does not invoke `next` in CoreDNS.
+    # Do not replace this with `failover SERVFAIL REFUSED`: installed 1.14.6 can
+    # cycle response-code failures until its deadline, even with an attempt cap.
+    # TCP avoids the small DNSCrypt UDP receive buffer; cached connections avoid
+    # creating a fresh socket and PF state for every lookup. Failed transport
+    # endpoints are health checked and skipped temporarily, then retried on recovery.
     forward . 127.0.0.1:15053 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
         tls_servername cloudflare-dns.com
         policy sequential
-        max_fails 0
+        force_tcp
+        max_fails 1
+        health_check 1s
+        failfast_all_unhealthy_upstreams
         max_connect_attempts 4
         read_timeout 1s
-        expire 0s
-        next SERVFAIL
+        expire 10s
+        next SERVFAIL REFUSED
     }
     forward . 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
         tls_servername cloudflare-dns.com
         policy sequential
-        max_fails 0
+        force_tcp
+        max_fails 1
+        health_check 1s
+        failfast_all_unhealthy_upstreams
         max_connect_attempts 3
         read_timeout 1s
-        expire 0s
-        next SERVFAIL
+        expire 10s
+        next SERVFAIL REFUSED
     }
     forward . tls://1.1.1.1 tls://1.0.0.1 {
         tls_servername cloudflare-dns.com
         policy sequential
-        max_fails 0
+        force_tcp
+        max_fails 1
+        health_check 1s
+        failfast_all_unhealthy_upstreams
         max_connect_attempts 2
         read_timeout 1s
-        expire 0s
+        expire 10s
     }
 }

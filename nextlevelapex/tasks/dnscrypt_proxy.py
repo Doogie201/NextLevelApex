@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 from nextlevelapex.core.task import TaskContext, TaskResult
-from nextlevelapex.tasks.dns_stack_runtime import (
-    ensure_dnscrypt_proxy_service,
-    load_dns_settings,
-)
+from nextlevelapex.tasks.dns_stack_runtime import ensure_dnscrypt_proxy_service, load_dns_settings
 
 TASK_NAME = "DNSCrypt Proxy"
 

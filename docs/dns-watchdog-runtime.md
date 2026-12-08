@@ -233,9 +233,15 @@ user services recover. Every Docker read or mutation explicitly uses the
 Pi-hole is started/restarted only when its pinned image digest and ID, managed
 label, exact v6 environment, secret-file wiring, data mounts, port publications,
 restart policy, network mode, empty capability additions, default namespace and
-device isolation, no container DNS/host/link/sysctl override, the image-default
+device isolation, no container DNS/link/sysctl override, the sole persistent
+`host.docker.internal:192.168.5.2` host mapping, the image-default
 entrypoint/command, and unprivileged state all match. Specification drift is
-manual-review-only; the watchdog never deletes or recreates a container.
+manual-review-only; the watchdog never deletes or recreates a container. A restart
+also requires a proven in-container UDP/TCP DNS listener failure, rechecked against
+the exact container ID before mutation. Bridge, correlation, filtering, and
+unproven executor failures cannot authorize restarting a healthy service.
+Correlation reads the query log as text (`grep -aF`) so NUL bytes do not suppress
+otherwise-valid query and forwarding evidence.
 
 Health and self-heal run as separate launchd jobs under a process supervisor,
 with 270-second and 300-second outer deadlines respectively. Health requests

@@ -77,6 +77,18 @@ readonly INSTALLED_PF_GUARD_PLIST="/Library/LaunchDaemons/com.nextlevelapex.dns-
 readonly INSTALLED_PF_ENABLE="/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
 readonly INSTALLED_PF_ENABLE_PLIST="/Library/LaunchDaemons/com.nextlevelapex.dns-pf-enable.plist"
 readonly PF_ENABLE_TOKEN_FILE="/var/run/com.nextlevelapex.dns-pf.token"
+# BEGIN GENERATED DNS SOURCE PINS
+# Run scripts/sync_dns_contracts.py --write after editing canonical assets.
+readonly SOURCE_FRONTDOOR_CONFIG_SHA256="3dafa298f24e6aa97d11e4970b92b3bd188bede11c371e3e035ebeed3989be98"
+readonly SOURCE_FRONTDOOR_PLIST_SHA256="9f5e70889c963c0a7feb91c305bb7a3dcca77b55a3c3f81bb3ae35b2018086ad"
+readonly SOURCE_ALIAS_PLIST_SHA256="dc0d9a143cda606944f2417a5bb1483410b3979ebd6e80bcd81d0d18ac88f65e"
+readonly SOURCE_PF_ANCHOR_SHA256="0cffd4b9cfcc695f6f2ed40b514268e41930d705ee1cf8448e3b8f46946fd260"
+readonly SOURCE_PF_GUARD_SHA256="00bed6818ef8fb24fb40fb1b4f560be72b50bd51026d3ba5d9680d43448d8997"
+readonly SOURCE_PF_GUARD_PLIST_SHA256="ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
+readonly SOURCE_PF_ENABLE_SHA256="abc570fd567703c7ef3424f0f58a19d628f42aa6860a0b5a624f1afc511abb62"
+readonly SOURCE_PF_ENABLE_PLIST_SHA256="a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
+# END GENERATED DNS SOURCE PINS
+
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nlx-dns-watchdog.XXXXXX")" ||
     fail "could not create a private staging directory"
 readonly TEMP_DIR
@@ -173,6 +185,30 @@ sha256()
 {
     shasum -a 256 "$1" | awk '{print $1}'
 }
+
+# BEGIN GENERATED DNS SOURCE CHECKS
+# Run scripts/sync_dns_contracts.py --write after editing canonical assets.
+check_generated_source_hashes()
+{
+    [ "$(sha256 "$SOURCE_FRONTDOOR_CONFIG")" = "$SOURCE_FRONTDOOR_CONFIG_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_FRONTDOOR_CONFIG; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_FRONTDOOR_PLIST")" = "$SOURCE_FRONTDOOR_PLIST_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_FRONTDOOR_PLIST; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_ALIAS_PLIST")" = "$SOURCE_ALIAS_PLIST_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_ALIAS_PLIST; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_PF_ANCHOR")" = "$SOURCE_PF_ANCHOR_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_PF_ANCHOR; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_PF_GUARD")" = "$SOURCE_PF_GUARD_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_PF_GUARD; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_PF_GUARD_PLIST")" = "$SOURCE_PF_GUARD_PLIST_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_PF_GUARD_PLIST; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_PF_ENABLE")" = "$SOURCE_PF_ENABLE_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_PF_ENABLE; run scripts/sync_dns_contracts.py --write"
+    [ "$(sha256 "$SOURCE_PF_ENABLE_PLIST")" = "$SOURCE_PF_ENABLE_PLIST_SHA256" ] ||
+        fail "generated source hash drift: SOURCE_PF_ENABLE_PLIST; run scripts/sync_dns_contracts.py --write"
+}
+check_generated_source_hashes
+# END GENERATED DNS SOURCE CHECKS
 
 test_cutover_lease()
 {

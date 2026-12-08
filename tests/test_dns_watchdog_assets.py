@@ -470,7 +470,7 @@ def test_shell_active_service_mappers_accept_one_enabled_match() -> None:
         assert result.stdout == "Studio Uplink|127.0.0.2\n"
 
 
-def test_filtering_only_failure_enters_existing_pihole_path_restart_mode() -> None:
+def test_filtering_only_failure_is_observed_without_pihole_restart() -> None:
     container_id = "a" * 64
     stubs = (
         f"\npihole_container_id_by_name() {{ /usr/bin/printf '{container_id}'; }}\n"
@@ -484,6 +484,7 @@ def test_filtering_only_failure_enters_existing_pihole_path_restart_mode() -> No
         + "  esac\n"
         + "}\n"
         + "test_pihole_static_contract() { return 0; }\n"
+        + "test_pihole_internal_dns() { return 0; }\n"
         + "launchctl() { return 0; }\n"
         + "test_pihole_contract() { return 0; }\n"
         + "test_system_pihole_correlation() { return 0; }\n"
@@ -500,10 +501,10 @@ def test_filtering_only_failure_enters_existing_pihole_path_restart_mode() -> No
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "pihole_path_unhealthy"
+    assert result.stdout == "filtering_unproven"
 
 
-def test_filtering_failure_is_rechecked_immediately_before_pihole_restart() -> None:
+def test_in_container_dns_failure_is_rechecked_immediately_before_pihole_restart() -> None:
     container_id = "b" * 64
     program = (
         _shell_function(SELFHEAL, "prepare_pihole_mutation_target")
@@ -516,14 +517,12 @@ def test_filtering_failure_is_rechecked_immediately_before_pihole_restart() -> N
         + "    *) return 99 ;;\n"
         + "  esac\n"
         + "}\n"
-        + "test_pihole_contract() { return 0; }\n"
-        + "test_system_pihole_correlation() { return 0; }\n"
-        + "filtering_calls=0\n"
-        + "test_pihole_filtering() { filtering_calls=$((filtering_calls + 1)); return 1; }\n"
+        + "internal_calls=0\n"
+        + "test_pihole_internal_dns() { internal_calls=$((internal_calls + 1)); return 1; }\n"
         + "pihole_mutation_id=''\n"
         + "prepare_pihole_mutation_target pihole_path_unhealthy\n"
         + "rc=$?\n"
-        + '/usr/bin/printf \'%s|%s|%s\\n\' "$rc" "$filtering_calls" '
+        + '/usr/bin/printf \'%s|%s|%s\\n\' "$rc" "$internal_calls" '
         + '"$pihole_mutation_id"\n'
     )
 
@@ -927,11 +926,12 @@ def test_watchdogs_encode_the_canonical_root_frontdoor_contract() -> None:
         assert 'COLIMA_LABEL="sh.brew.colima"' in content
         assert 'PLAINTEXT_IPV6_PROBE_TARGET="2606:4700:4700::1111"' in content
         assert "pass out quick on bridge100 inet proto { tcp udp }" in content
-        assert "keep state (if-bound)" in content
+        assert "no state" in content
+        assert "keep state (if-bound)" not in content
         assert "rdr on lo0 inet proto { tcp udp }" not in content
         assert "pass quick on lo0 inet proto { tcp udp }" in content
-        assert "tcp.first 8" in content
-        assert "udp.multiple 8" in content
+        assert "tcp.first 8" not in content
+        assert "udp.multiple 8" not in content
         assert "block return out quick on ! lo0 inet proto { tcp udp }" in content
         assert "block return out quick on ! lo0 inet6 proto { tcp udp }" in content
         assert 'StartInterval raw -o - "$PF_GUARD_PLIST"' in content
@@ -978,7 +978,7 @@ def test_watchdogs_encode_the_canonical_root_frontdoor_contract() -> None:
         assert "{{json .HostConfig.CapAdd}}" in content
         assert '[ "$cap_add" = "null" ]' in content
         assert "{{json .HostConfig.ExtraHosts}}" in content
-        assert '[ "$extra_hosts" = "null" ]' in content
+        assert '[ "$extra_hosts" = \'["host.docker.internal:192.168.5.2"]\' ]' in content
         assert content.count("awk 'NF' | LC_ALL=C sort") >= 3
         assert '[ "$dns_override" = "[]" ]' in content
         assert '[ "$entrypoint" = \'["start.sh"]\' ]' in content
@@ -1015,7 +1015,7 @@ def test_watchdogs_encode_the_canonical_root_frontdoor_contract() -> None:
         assert "cloudflared" not in content
         assert "docker rm" not in content
         assert "colima delete" not in content
-        for rule in _active_lines(PRIMARY_PF) + _active_lines(FALLBACK_PF):
+        for rule in _active_lines(PRIMARY_PF):
             assert rule in content
 
     health = _text(HEALTHCHECK)

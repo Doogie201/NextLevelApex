@@ -35,7 +35,7 @@ FRONTDOOR_BIN="${FRONTDOOR_ROOT}/coredns"
 FRONTDOOR_CONFIG="${FRONTDOOR_ROOT}/Corefile"
 FRONTDOOR_LOG="/Library/Logs/NextLevelApex/coredns-frontdoor.log"
 FRONTDOOR_BIN_SHA256="b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
-FRONTDOOR_CONFIG_SHA256="6a748e43107abdbf9b16338a9af1579a2c1ec97b8007d500b0e48a179c6bb015"
+FRONTDOOR_CONFIG_SHA256="3dafa298f24e6aa97d11e4970b92b3bd188bede11c371e3e035ebeed3989be98"
 LOOPBACK_ALIAS_LABEL="com.nextlevelapex.lo0-alias"
 LOOPBACK_ALIAS_PLIST="/Library/LaunchDaemons/${LOOPBACK_ALIAS_LABEL}.plist"
 COREDNS_ADDRESS="127.0.0.1"
@@ -70,17 +70,17 @@ PIHOLE_PASSWORD_FILE="$HOME/.config/nextlevelapex/pihole_admin_password"
 COLIMA_LABEL="sh.brew.colima"
 PF_ANCHOR="com.nextlevelapex.dns"
 PF_ANCHOR_FILE="/etc/pf.anchors/${PF_ANCHOR}"
-PF_ANCHOR_SHA256="e561ed52c5f8278aafa4adc0f0a6e723afad062e033e291db2fcee16d2df798e"
+PF_ANCHOR_SHA256="0cffd4b9cfcc695f6f2ed40b514268e41930d705ee1cf8448e3b8f46946fd260"
 PF_CONFIG="/etc/pf.conf"
 PF_GUARD_LABEL="com.nextlevelapex.dns-pf"
 PF_GUARD_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
-PF_GUARD_SCRIPT_SHA256="a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
+PF_GUARD_SCRIPT_SHA256="00bed6818ef8fb24fb40fb1b4f560be72b50bd51026d3ba5d9680d43448d8997"
 PF_GUARD_PLIST="/Library/LaunchDaemons/${PF_GUARD_LABEL}.plist"
 PF_GUARD_PLIST_SHA256="ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_GUARD_LOG="/Library/Logs/NextLevelApex/dns-pf.log"
 PF_ENABLE_LABEL="com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_SCRIPT_SHA256="bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
+PF_ENABLE_SCRIPT_SHA256="abc570fd567703c7ef3424f0f58a19d628f42aa6860a0b5a624f1afc511abb62"
 PF_ENABLE_PLIST="/Library/LaunchDaemons/${PF_ENABLE_LABEL}.plist"
 PF_ENABLE_PLIST_SHA256="a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_LOG="/Library/Logs/NextLevelApex/dns-pf-enable.log"
@@ -482,28 +482,37 @@ errors
 forward . 127.0.0.1:15053 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 4
 read_timeout 1s
-expire 0s
-next SERVFAIL
+expire 10s
+next SERVFAIL REFUSED
 }
 forward . 127.0.0.1:5053 tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 3
 read_timeout 1s
-expire 0s
-next SERVFAIL
+expire 10s
+next SERVFAIL REFUSED
 }
 forward . tls://1.1.1.1 tls://1.0.0.1 {
 tls_servername cloudflare-dns.com
 policy sequential
-max_fails 0
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
 max_connect_attempts 2
 read_timeout 1s
-expire 0s
+expire 10s
 }
 }"
   [ "$actual" = "$expected" ]
@@ -726,12 +735,15 @@ test_coredns_config() {
   expected=".:15053 {
 bind 127.0.0.1
 errors
-forward . 192.168.64.2:53 127.0.0.1:5053 {
+forward . 192.168.64.2:53 {
 policy sequential
-max_fails 0
-max_connect_attempts 2
+force_tcp
+max_fails 1
+health_check 1s
+failfast_all_unhealthy_upstreams
+max_connect_attempts 1
 read_timeout 1s
-expire 0s
+expire 10s
 }
 }"
   [ "$actual" = "$expected" ]
@@ -995,7 +1007,7 @@ volume|pihole_dnsmasq_data|/etc/dnsmasq.d|true"
     [ "$ipc_mode" = "private" ] &&
     [ -z "$userns_mode" ] &&
     [ "$cgroupns_mode" = "private" ] &&
-    [ "$extra_hosts" = "null" ] &&
+    [ "$extra_hosts" = '["host.docker.internal:192.168.5.2"]' ] &&
     [ "$dns_override" = "[]" ] &&
     [ "$dns_search" = "[]" ] &&
     [ "$dns_options" = "[]" ] &&
@@ -1042,9 +1054,9 @@ test_system_pihole_correlation() {
   resolver_probe_name="nlx-health-$(date +%s)-$$.example.com"
   dscacheutil -q host -a name "$resolver_probe_name" >/dev/null 2>&1 || true
   for _ in {1..5}; do
-    entries="$(docker_colima exec pihole grep -F "$resolver_probe_name" /var/log/pihole/pihole.log 2>/dev/null || true)"
-    if printf '%s\n' "$entries" | grep -Fq "query[A] ${resolver_probe_name} from" &&
-       printf '%s\n' "$entries" | grep -Fq "forwarded ${resolver_probe_name} to"; then
+    entries="$(docker_colima exec pihole grep -aF "$resolver_probe_name" /var/log/pihole/pihole.log 2>/dev/null || true)"
+    if printf '%s\n' "$entries" | grep -aFq "query[A] ${resolver_probe_name} from" &&
+       printf '%s\n' "$entries" | grep -aFq "forwarded ${resolver_probe_name} to"; then
       return 0
     fi
     sleep 1
@@ -1110,10 +1122,10 @@ test_pf_source_exact() {
     sha256_is_exact "$PF_ANCHOR_FILE" "$PF_ANCHOR_SHA256" &&
     root_owned_not_writable_by_others "$PF_CONFIG" || return 1
   actual="$(normalize_pf_source "$PF_ANCHOR_FILE")"
-  expected="pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 keep state (if-bound)
+  expected="pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 no state
+pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 no state
 block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53
 block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53"
   [ "$actual" = "$expected" ] && test_pf_config_attachments
@@ -1269,6 +1281,105 @@ test_pf_live_main_attachment_order() {
       exit !valid
     }
   '
+}
+
+# PF's "memory" counter covers allocation failures, including packet metadata
+# and state storage. A rise does not identify the affected flow or prove state
+# table exhaustion. Key the baseline to boot time and accept counter resets.
+PF_MEMORY_STATE_FILE="$LOG_DIR/pf-memory-drops.state"
+pf_memory_drops_delta=0
+check_pf_memory_drops() {
+  local info current boot stored_boot stored_count
+  info="$(sudo -n /sbin/pfctl -s info 2>/dev/null)" || return 0
+  current="$(printf '%s\n' "$info" | awk '$1 == "memory" {print $2; exit}')"
+  case "$current" in ""|*[!0-9]*) return 0 ;; esac
+  boot="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')"
+  stored_boot=""
+  stored_count=""
+  if [ -r "$PF_MEMORY_STATE_FILE" ]; then
+    stored_boot="$(sed -n 's/^boot=//p' "$PF_MEMORY_STATE_FILE" | head -n 1)"
+    stored_count="$(sed -n 's/^memory=//p' "$PF_MEMORY_STATE_FILE" | head -n 1)"
+  fi
+  if [ -n "$stored_count" ] && [ "$stored_boot" = "$boot" ] &&
+     [ "$current" -gt "$stored_count" ]; then
+    pf_memory_drops_delta=$((current - stored_count))
+  fi
+  printf 'boot=%s\nmemory=%s\n' "$boot" "$current" > "$PF_MEMORY_STATE_FILE.$$" &&
+    mv -f "$PF_MEMORY_STATE_FILE.$$" "$PF_MEMORY_STATE_FILE"
+  return 0
+}
+
+# The global UDP full-socket-buffer counter cannot name the socket or time of
+# individual drops. Capture concurrent activity as diagnostic candidates only;
+# traffic volume does not establish which socket dropped packets. Separate rate
+# limit; does not alter dns_mode.
+UDP_SOCKBUF_STATE_FILE="$LOG_DIR/udp-sockbuf-drops.state"
+UDP_SOCKBUF_CAPTURE_DIR="$LOG_DIR/udp-sockbuf-captures"
+UDP_SOCKBUF_ALERT_THRESHOLD="${UDP_SOCKBUF_ALERT_THRESHOLD:-100}"
+UDP_SOCKBUF_CAPTURE_KEEP=40
+udp_sockbuf_drops_delta=0
+udp_sockbuf_capture_file=""
+capture_udp_sockbuf_activity() {
+  local stamp out
+  mkdir -p "$UDP_SOCKBUF_CAPTURE_DIR" 2>/dev/null || return 0
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  out="$UDP_SOCKBUF_CAPTURE_DIR/capture-$stamp.txt"
+  {
+    printf '# UDP socket-buffer drop capture %s (delta=%s since last check)\n' \
+      "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$udp_sockbuf_drops_delta"
+    printf '# Concurrent activity only; this capture does not attribute dropped packets to a socket.\n'
+    printf '\n## netstat -s -p udp\n'
+    /usr/sbin/netstat -s -p udp 2>&1
+    printf '\n## nettop per-process UDP byte deltas over 2s (-d); busiest receivers first\n'
+    /usr/bin/nettop -m udp -d -L 3 -s 1 -n -x -J bytes_in,bytes_out,rcvsize 2>&1 |
+      awk -F, 'BEGIN{s=0} /^time,|^,/ {s++; next} s==3 && $1 !~ /^(udp|tcp)[46]? / && $2 ~ /^[0-9]+$/ {print $2 "," $0}' |
+      sort -t, -k1,1nr | cut -d, -f2- | head -n 40
+    printf '\n## nettop per-socket UDP snapshot (cumulative)\n'
+    /usr/bin/nettop -m udp -L 1 -n -x -J bytes_in,bytes_out,rcvsize 2>&1 | head -n 400
+    printf '\n## lsof UDP sockets visible to this user\n'
+    /usr/sbin/lsof -nP -iUDP 2>&1 | head -n 400
+    printf '\n## top CPU processes\n'
+    /bin/ps -Ao pid,pcpu,rss,comm -r 2>&1 | head -n 25
+  } > "$out.$$" 2>&1 || true
+  # pipefail + head can make the block "fail" (SIGPIPE); keep the capture anyway.
+  [ -s "$out.$$" ] && mv -f "$out.$$" "$out" && udp_sockbuf_capture_file="$out"
+  rm -f "$out.$$"
+  # Bounded retention (find avoids zsh nomatch errors on an empty glob).
+  /usr/bin/find "$UDP_SOCKBUF_CAPTURE_DIR" -maxdepth 1 -name 'capture-*.txt' -type f 2>/dev/null |
+    sort -r | tail -n +$((UDP_SOCKBUF_CAPTURE_KEEP + 1)) | while IFS= read -r old; do rm -f "$old"; done || true
+  return 0
+}
+check_udp_sockbuf_drops() {
+  local current boot stored_boot stored_count stored_alert now
+  current="$(/usr/sbin/netstat -s -p udp 2>/dev/null |
+    awk '/dropped due to full socket buffers/ {print $1; exit}')"
+  case "$current" in ""|*[!0-9]*) return 0 ;; esac
+  boot="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')"
+  now="$(date +%s)"
+  stored_boot=""; stored_count=""; stored_alert=0
+  if [ -r "$UDP_SOCKBUF_STATE_FILE" ]; then
+    stored_boot="$(sed -n 's/^boot=//p' "$UDP_SOCKBUF_STATE_FILE" | head -n 1)"
+    stored_count="$(sed -n 's/^dropped=//p' "$UDP_SOCKBUF_STATE_FILE" | head -n 1)"
+    stored_alert="$(sed -n 's/^last_alert=//p' "$UDP_SOCKBUF_STATE_FILE" | head -n 1)"
+  fi
+  case "$stored_alert" in ""|*[!0-9]*) stored_alert=0 ;; esac
+  if [ -n "$stored_count" ] && [ "$stored_boot" = "$boot" ] &&
+     [ "$current" -gt "$stored_count" ]; then
+    udp_sockbuf_drops_delta=$((current - stored_count))
+  fi
+  if [ "$udp_sockbuf_drops_delta" -ge "$UDP_SOCKBUF_ALERT_THRESHOLD" ]; then
+    capture_udp_sockbuf_activity
+    if [ $((now - stored_alert)) -ge "$ALERT_INTERVAL_SECONDS" ]; then
+      if send_notification "UDP packets being dropped" \
+        "${udp_sockbuf_drops_delta} UDP datagrams dropped for full socket buffers since the last check. Capture: ${udp_sockbuf_capture_file:-unavailable}"; then
+        stored_alert="$now"
+        notes+=("notification_sent_udp_sockbuf")
+      fi
+    fi
+  fi
+  printf 'boot=%s\ndropped=%s\nlast_alert=%s\n' "$boot" "$current" "$stored_alert" \
+    > "$UDP_SOCKBUF_STATE_FILE.$$" && mv -f "$UDP_SOCKBUF_STATE_FILE.$$" "$UDP_SOCKBUF_STATE_FILE"
+  return 0
 }
 
 test_pf_live_privileged() {
@@ -1960,6 +2071,15 @@ else
   [ "$pf_live_read" != "mismatch" ] || policy_reasons+=("Live PF rules differ from the canonical anchor")
   [ "$pf_live_read" != "unprivileged" ] || policy_reasons+=("Live PF rules could not be read through the exact read-only sudo policy")
 fi
+check_pf_memory_drops
+if [ "$pf_memory_drops_delta" -gt 0 ]; then
+  notes+=("pf_memory_drops_rising")
+  policy_reasons+=("PF reported ${pf_memory_drops_delta} packet drops due to allocation failures since the last check; affected flows are unknown")
+fi
+check_udp_sockbuf_drops
+if [ "$udp_sockbuf_drops_delta" -ge "$UDP_SOCKBUF_ALERT_THRESHOLD" ]; then
+  notes+=("udp_socket_buffer_drops_rising_${udp_sockbuf_drops_delta}")
+fi
 
 fallback_ok=false
 frontdoor_local_upstreams_safe=false
@@ -1982,10 +2102,15 @@ fi
 if ! $fallback_ok && [ "$system_dns" != "ok" ] &&
    [ "$pf_status" = "enabled-exact" ] && [ "$plaintext_dns" = "blocked" ]; then
   dns_mode="fail-closed"
+  # 2026-11-06: fail-closed previously never requested self-heal, so recoverable
+  # faults (e.g. hand-edited service resolvers) persisted indefinitely. The
+  # self-heal job is lock-coordinated and gates every mutation on its own proofs.
+  trigger_selfheal_async || true
   notify_user "fail_closed" "DNS unavailable (fail-closed)" \
     "Encrypted fallback cannot currently resolve; plaintext DNS remains prohibited. $(join_notes "${path_reasons[@]}")"
 elif ! $fallback_ok; then
   dns_mode="privacy-path-degraded"
+  trigger_selfheal_async || true
   notify_user "path_degraded" "DNS privacy path needs attention" \
     "Encrypted fallback is not end-to-end and fail-closed enforcement is not proven. $(join_notes "${path_reasons[@]}" "${policy_reasons[@]}")"
 elif [ ${#policy_reasons[@]} -gt 0 ]; then

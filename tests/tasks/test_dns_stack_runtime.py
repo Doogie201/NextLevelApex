@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import stat
@@ -840,7 +841,18 @@ def test_inspect_pihole_container_requires_loopback_udp_and_tcp_publication(monk
     assert runtime.inspect_pihole_container(settings)["recreate_required"] is True
 
 
-def test_inspect_pihole_container_accepts_bridge_and_loopback_publications(monkeypatch):
+@pytest.mark.parametrize(
+    ("extra_hosts", "expected_recreation"),
+    [
+        ([runtime.PIHOLE_HOST_MAPPING], False),
+        (None, True),
+        (["host.docker.internal:172.17.0.1"], True),
+        ([runtime.PIHOLE_HOST_MAPPING, "unexpected.example:192.0.2.1"], True),
+    ],
+)
+def test_inspect_pihole_container_accepts_only_persisted_mac_host_mapping(
+    monkeypatch, extra_hosts, expected_recreation
+):
     settings = _settings()
     monkeypatch.setattr(
         runtime,
@@ -859,6 +871,7 @@ def test_inspect_pihole_container_accepts_bridge_and_loopback_publications(monke
                 "NetworkMode": "bridge",
                 "Privileged": False,
                 "CapAdd": None,
+                "ExtraHosts": extra_hosts,
                 "Binds": [
                     f"{runtime.PIHOLE_DATA}:/etc/pihole",
                     f"{runtime.DNSMASQ_DATA}:/etc/dnsmasq.d",
@@ -889,7 +902,7 @@ def test_inspect_pihole_container_accepts_bridge_and_loopback_publications(monke
         },
     )
 
-    assert runtime.inspect_pihole_container(settings)["recreate_required"] is False
+    assert runtime.inspect_pihole_container(settings)["recreate_required"] is expected_recreation
 
 
 def test_inspect_pihole_container_rejects_extra_publication(monkeypatch):
@@ -990,15 +1003,16 @@ def test_render_coredns_config_matches_mechanically_proven_failover_contract():
 
     assert ".:15053 {" in active_lines
     assert "bind 127.0.0.1" in active_lines
-    assert "forward . 192.168.64.2:53 127.0.0.1:5053 {" in active_lines
+    assert "forward . 192.168.64.2:53 {" in active_lines
     assert "policy sequential" in active_lines
-    assert "max_fails 0" in active_lines
-    assert "max_connect_attempts 2" in active_lines
+    assert "max_fails 1" in active_lines
+    assert "max_connect_attempts 1" in active_lines
     assert "read_timeout 1s" in active_lines
-    assert "expire 0s" in active_lines
+    assert "expire 10s" in active_lines
     assert not any(line.startswith("failover ") for line in active_lines)
-    assert not any(line.startswith("health_check ") for line in active_lines)
-    assert "failfast_all_unhealthy_upstreams" not in active_lines
+    assert "health_check 1s" in active_lines
+    assert "force_tcp" in active_lines
+    assert "failfast_all_unhealthy_upstreams" in active_lines
     assert not any(line.startswith(("next ", "cache ")) for line in active_lines)
 
 
@@ -1021,8 +1035,8 @@ def test_render_coredns_launch_agent_matches_managed_contract():
 
 def test_validate_coredns_config_rejects_bypass_rcodes_before_start(monkeypatch, tmp_path):
     content = runtime.render_coredns_config(_settings()).replace(
-        "        expire 0s",
-        "        expire 0s\n        failover SERVFAIL",
+        "        expire 10s",
+        "        expire 10s\n        failover SERVFAIL",
     )
 
     def unexpected_popen(*args, **kwargs):
@@ -2005,6 +2019,7 @@ def test_pihole_replacement_preflights_then_rolls_back_failed_create(monkeypatch
     assert "WEBPASSWORD_FILE=pihole_admin_password" in run_cmd
     assert "com.nextlevelapex.managed=dns-stack" in run_cmd
     assert f"FTLCONF_dns_upstreams={settings.pihole_upstream}" in run_cmd
+    assert run_cmd[run_cmd.index("--add-host") + 1] == runtime.PIHOLE_HOST_MAPPING
     assert not any(arg.startswith(("DNS1=", "DNS2=")) for arg in run_cmd)
     assert f"{runtime.PASSWORD_PATH}:/run/secrets/pihole_admin_password:ro" in run_cmd
     assert not any(arg.startswith("WEBPASSWORD=") for arg in run_cmd)
@@ -2183,3 +2198,57 @@ def test_serialize_command_redacts_legacy_inline_pihole_password():
         "pihole",
     ]
     assert "operator-secret" not in repr(serialized)
+
+
+def test_pihole_success_retains_stopped_preimage_for_operator_rollback(monkeypatch):
+    settings = _settings()
+    archive = "pihole-nextlevelapex-backup-20261208T141500Z"
+    summaries = iter(
+        [
+            {"present": True, "recreate_required": True},
+            {"present": True, "recreate_required": False},
+        ]
+    )
+    commands = []
+    monkeypatch.setattr(runtime, "inspect_pihole_container", lambda settings: next(summaries))
+    monkeypatch.setattr(runtime, "inspect_container", lambda name, context=None: None)
+    monkeypatch.setattr(runtime, "ensure_pihole_password_file", lambda settings, rotate: False)
+    monkeypatch.setattr(runtime, "wait_for_pihole_health", lambda: True)
+    monkeypatch.setattr(runtime, "get_pihole_upstreams", lambda: {settings.pihole_upstream})
+    monkeypatch.setattr(runtime, "validate_pihole_endpoints", lambda settings: {"success": True})
+
+    def fake_run(cmd, timeout):
+        commands.append(cmd)
+        return runtime.CommandOutcome(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(runtime, "_run", fake_run)
+    result = runtime.ensure_pihole_container(settings, rollback_archive=archive)
+    assert result.success
+    assert result.evidence["rollback_archive"] == archive
+    json.dumps(result.evidence)
+    assert [
+        "docker",
+        "--context",
+        "colima",
+        "rename",
+        runtime.PIHOLE_ROLLBACK_CONTAINER,
+        archive,
+    ] in commands
+    assert [
+        "docker",
+        "--context",
+        "colima",
+        "rm",
+        runtime.PIHOLE_ROLLBACK_CONTAINER,
+    ] not in commands
+
+
+def test_pihole_rejects_invalid_archive_before_any_docker_access(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid archive must not reach Docker")
+
+    monkeypatch.setattr(runtime, "inspect_container", forbidden)
+    monkeypatch.setattr(runtime, "inspect_pihole_container", forbidden)
+    result = runtime.ensure_pihole_container(_settings(), rollback_archive="--bad")
+    assert not result.success
+    assert not result.changed

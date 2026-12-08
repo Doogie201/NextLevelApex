@@ -52,10 +52,10 @@ validate_root_file()
 validate_policy_contract()
 {
     candidate="$1"
-    expected_policy='pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, udp.first 8, udp.single 8, udp.multiple 8)
-pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 keep state (if-bound)
+    expected_policy='pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 no state
+pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 no state
 block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53
 block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53'
     [ "$(normalized_config "$candidate")" = "$expected_policy" ] ||

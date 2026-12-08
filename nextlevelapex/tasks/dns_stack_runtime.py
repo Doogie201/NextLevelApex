@@ -31,6 +31,10 @@ PIHOLE_IMAGE = (
     "pihole/pihole@sha256:ee348529cea9601df86ad94d62a39cad26117e1eac9e82d8876aa0ec7fe1ba27"
 )
 PIHOLE_UPSTREAM = "host.docker.internal#5053"
+# Lima user-v2's Mac-host endpoint.  Persist this mapping in the container
+# specification: FTL must not need DNS to resolve its own upstream at startup.
+# This is deliberately not Docker's host-gateway, which points at the Linux VM.
+PIHOLE_HOST_MAPPING = "host.docker.internal:192.168.5.2"
 PIHOLE_WEB_PORT = 8080
 PIHOLE_LOOPBACK_IP = "127.0.0.1"
 PIHOLE_LOOPBACK_PORT = 53053
@@ -1453,12 +1457,24 @@ def ensure_docker_context_colima(dry_run: bool = False) -> StepResult:
     return StepResult(True, True, messages, evidence)
 
 
-def ensure_pihole_container(settings: DNSSettings, dry_run: bool = False) -> StepResult:
+def ensure_pihole_container(
+    settings: DNSSettings, dry_run: bool = False, *, rollback_archive: str | None = None
+) -> StepResult:
     messages: list[tuple[Severity, str]] = []
     evidence: dict[str, Any] = {}
     changed = False
     replacement_started = False
     rollback_container: str | None = None
+
+    if rollback_archive is not None:
+        if not re.fullmatch(r"pihole-nextlevelapex-backup-[0-9]{8}T[0-9]{6}Z", rollback_archive):
+            return StepResult(
+                False, False, [(Severity.ERROR, "Invalid Pi-hole rollback archive name.")], {}
+            )
+        if inspect_container(rollback_archive, context=PIHOLE_DOCKER_CONTEXT) is not None:
+            return StepResult(
+                False, False, [(Severity.ERROR, "Pi-hole rollback archive already exists.")], {}
+            )
 
     evidence["password_path"] = str(PASSWORD_PATH)
     evidence["password_created"] = False
@@ -1656,6 +1672,8 @@ def ensure_pihole_container(settings: DNSSettings, dry_run: bool = False) -> Ste
                     f"{settings.resolver_ip}:{settings.pihole_web_port}:80",
                     "--restart",
                     "unless-stopped",
+                    "--add-host",
+                    PIHOLE_HOST_MAPPING,
                     "-v",
                     f"{PIHOLE_DATA}:/etc/pihole",
                     "-v",
@@ -1694,7 +1712,7 @@ def ensure_pihole_container(settings: DNSSettings, dry_run: bool = False) -> Ste
         return fail_after_replacement("Pi-hole did not become healthy in time.")
 
     upstream = get_pihole_upstreams()
-    evidence["before_upstream"] = upstream
+    evidence["before_upstream"] = sorted(upstream)
     if settings.pihole_upstream not in upstream or len(upstream) != 1:
         set_result = set_pihole_upstream(settings.pihole_upstream)
         evidence["set_upstream"] = set_result
@@ -1735,16 +1753,29 @@ def ensure_pihole_container(settings: DNSSettings, dry_run: bool = False) -> Ste
         is not None
     )
     if stale_rollback_present:
+        cleanup_args = (
+            ["rename", PIHOLE_ROLLBACK_CONTAINER, rollback_archive]
+            if rollback_archive is not None
+            else ["rm", PIHOLE_ROLLBACK_CONTAINER]
+        )
         cleanup = _run(
             docker_command(
-                ["rm", PIHOLE_ROLLBACK_CONTAINER],
+                cleanup_args,
                 context=PIHOLE_DOCKER_CONTEXT,
             ),
             timeout=60,
         )
         evidence["rollback_cleanup"] = _serialize_command(cleanup)
         if cleanup.success:
-            messages.append((Severity.INFO, "Removed the validated Pi-hole rollback container."))
+            if rollback_archive is not None:
+                evidence["rollback_archive"] = rollback_archive
+                messages.append(
+                    (Severity.INFO, "Retained the stopped Pi-hole preimage for operator rollback.")
+                )
+            else:
+                messages.append(
+                    (Severity.INFO, "Removed the validated Pi-hole rollback container.")
+                )
         else:
             messages.append(
                 (
@@ -2860,6 +2891,7 @@ def inspect_pihole_container(settings: DNSSettings) -> dict[str, Any]:
         host_config.get("NetworkMode") == "bridge"
         and host_config.get("Privileged") is False
         and not (host_config.get("CapAdd") or [])
+        and host_config.get("ExtraHosts") == [PIHOLE_HOST_MAPPING]
     )
     if (
         legacy_inline_password
@@ -3643,10 +3675,13 @@ def validate_coredns_config(
     directives = {line.split()[0] for line in active_lines if line}
     required_lines = {
         "policy sequential",
-        "max_fails 0",
-        "max_connect_attempts 2",
+        "force_tcp",
+        "max_fails 1",
+        "health_check 1s",
+        "failfast_all_unhealthy_upstreams",
+        "max_connect_attempts 1",
         "read_timeout 1s",
-        "expire 0s",
+        "expire 10s",
     }
     forward_lines = [line for line in active_lines if line.startswith("forward ")]
     evidence["active_lines"] = active_lines
@@ -3655,10 +3690,10 @@ def validate_coredns_config(
         evidence["error"] = "expected exactly one forward directive"
         return evidence
     if not re.fullmatch(
-        r"forward \. 192\.168\.64\.2:53 127\.0\.0\.1:5053 \{",
+        r"forward \. 192\.168\.64\.2:53 \{",
         forward_lines[0],
     ):
-        evidence["error"] = "forward upstreams are not in canonical primary/fallback order"
+        evidence["error"] = "user front must forward only to canonical Pi-hole"
         return evidence
     if not required_lines.issubset(set(active_lines)):
         evidence["error"] = "required transport-failover settings are missing"
@@ -3670,12 +3705,15 @@ def validate_coredns_config(
         ".:15053 {",
         "bind 127.0.0.1",
         "errors",
-        "forward . 192.168.64.2:53 127.0.0.1:5053 {",
+        "forward . 192.168.64.2:53 {",
         "policy sequential",
-        "max_fails 0",
-        "max_connect_attempts 2",
+        "force_tcp",
+        "max_fails 1",
+        "health_check 1s",
+        "failfast_all_unhealthy_upstreams",
+        "max_connect_attempts 1",
         "read_timeout 1s",
-        "expire 0s",
+        "expire 10s",
         "}",
         "}",
     ]

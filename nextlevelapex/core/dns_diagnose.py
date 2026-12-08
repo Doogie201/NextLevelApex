@@ -11,14 +11,14 @@ COREDNS_PORT = "15053"
 DNSCRYPT_PROXY_PORT = "5053"
 PF_ANCHOR = "com.nextlevelapex.dns"
 PF_ANCHOR_FILE = "/etc/pf.anchors/com.nextlevelapex.dns"
-PF_ANCHOR_SHA256 = "e561ed52c5f8278aafa4adc0f0a6e723afad062e033e291db2fcee16d2df798e"
+PF_ANCHOR_SHA256 = "0cffd4b9cfcc695f6f2ed40b514268e41930d705ee1cf8448e3b8f46946fd260"
 PF_GUARD_PROGRAM = "/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
-PF_GUARD_PROGRAM_SHA256 = "a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
+PF_GUARD_PROGRAM_SHA256 = "00bed6818ef8fb24fb40fb1b4f560be72b50bd51026d3ba5d9680d43448d8997"
 PF_GUARD_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.dns-pf.plist"
 PF_GUARD_PLIST_SHA256 = "ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_ENABLE_LABEL = "com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_PROGRAM = "/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_PROGRAM_SHA256 = "bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
+PF_ENABLE_PROGRAM_SHA256 = "abc570fd567703c7ef3424f0f58a19d628f42aa6860a0b5a624f1afc511abb62"
 PF_ENABLE_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.dns-pf-enable.plist"
 PF_ENABLE_PLIST_SHA256 = "a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_TOKEN = "/var/run/com.nextlevelapex.dns-pf.token"
@@ -29,7 +29,7 @@ FRONTDOOR_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.coredns-frontdoor.pl
 FRONTDOOR_ALIAS_LABEL = "com.nextlevelapex.lo0-alias"
 FRONTDOOR_ALIAS_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.lo0-alias.plist"
 FRONTDOOR_PROGRAM_SHA256 = "b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
-FRONTDOOR_CONFIG_SHA256 = "6a748e43107abdbf9b16338a9af1579a2c1ec97b8007d500b0e48a179c6bb015"
+FRONTDOOR_CONFIG_SHA256 = "3dafa298f24e6aa97d11e4970b92b3bd188bede11c371e3e035ebeed3989be98"
 FRONTDOOR_PLIST_SHA256 = "9f5e70889c963c0a7feb91c305bb7a3dcca77b55a3c3f81bb3ae35b2018086ad"
 FRONTDOOR_ALIAS_PLIST_SHA256 = "dc0d9a143cda606944f2417a5bb1483410b3979ebd6e80bcd81d0d18ac88f65e"
 PIHOLE_BRIDGE_ADDRESS = "192.168.64.2"
@@ -369,27 +369,33 @@ def _probe_frontdoor_dnssec_validation(run: Runner) -> bool | None:
 
 
 def _expected_pf_rules() -> list[str]:
-    state = (
-        "keep state (if-bound, tcp.first 8, tcp.established 8, tcp.closing 8, "
-        "udp.first 8, udp.single 8, udp.multiple 8)"
-    )
+    # Generated from assets/pf/com.nextlevelapex.dns; do not edit.
     return [
-        "pass quick on lo0 inet proto tcp from any to 127.0.0.2 " f"port = 53 flags S/SA {state}",
-        "pass quick on lo0 inet proto udp from any to 127.0.0.2 port = 53 " f"{state}",
-        "pass quick on lo0 inet proto tcp from any to 127.0.0.1 "
-        f"port = 15053 flags S/SA {state}",
-        "pass quick on lo0 inet proto udp from any to 127.0.0.1 port = 15053 " f"{state}",
-        "pass quick on lo0 inet proto tcp from any to 127.0.0.1 " f"port = 5053 flags S/SA {state}",
-        "pass quick on lo0 inet proto udp from any to 127.0.0.1 port = 5053 " f"{state}",
-        "pass out quick on bridge100 inet proto tcp from any to 192.168.64.2 "
-        "port = 53 flags S/SA keep state (if-bound)",
-        "pass out quick on bridge100 inet proto udp from any to 192.168.64.2 "
-        "port = 53 keep state (if-bound)",
+        "pass quick on lo0 inet proto tcp from any to 127.0.0.2 port = 53 no state",
+        "pass quick on lo0 inet proto udp from any to 127.0.0.2 port = 53 no state",
+        "pass quick on lo0 inet proto tcp from any to 127.0.0.1 port = 15053 no state",
+        "pass quick on lo0 inet proto udp from any to 127.0.0.1 port = 15053 no state",
+        "pass quick on lo0 inet proto tcp from any to 127.0.0.1 port = 5053 no state",
+        "pass quick on lo0 inet proto udp from any to 127.0.0.1 port = 5053 no state",
+        "pass out quick on bridge100 inet proto tcp from any to 192.168.64.2 port = 53 no state",
+        "pass out quick on bridge100 inet proto udp from any to 192.168.64.2 port = 53 no state",
         "block return out quick on ! lo0 inet proto tcp from any to any port = 53",
         "block return out quick on ! lo0 inet proto udp from any to any port = 53",
         "block return out quick on ! lo0 inet6 proto tcp from any to any port = 53",
         "block return out quick on ! lo0 inet6 proto udp from any to any port = 53",
     ]
+
+
+def _pf_filter_matches(observed: list[str], expected: list[str]) -> bool:
+    # pfctl can reorder disjoint rules during optimization. Require the exact
+    # rules with no duplicates, and retain exception-before-block precedence.
+    pass_count = sum(line.startswith("pass ") for line in expected)
+    return (
+        len(observed) == len(expected)
+        and all(line.startswith("pass ") for line in observed[:pass_count])
+        and all(line.startswith("block ") for line in observed[pass_count:])
+        and sorted(observed) == sorted(expected)
+    )
 
 
 def _route_interface_for(run: Runner, target: str, *, ipv6: bool = False) -> str | None:
@@ -512,7 +518,7 @@ def _probe_pf_policy(run: Runner) -> tuple[str, str]:
     proven = (
         re.search(r"^Status:\s+Enabled", results["info"].stdout, re.MULTILINE)  # type: ignore[union-attr]
         is not None
-        and observed_filter == expected_filter
+        and _pf_filter_matches(observed_filter, expected_filter)
         and not results["nat"].stdout.strip()  # type: ignore[union-attr]
         and _live_main_anchor_precedes_apple(
             results["main_filter"].stdout,  # type: ignore[union-attr]

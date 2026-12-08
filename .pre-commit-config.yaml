@@ -69,7 +69,7 @@ repos:
         language_version: python3.11 # <-- was python3.13
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.6 # keep in sync with your lockfile/ruff version
+    rev: v0.15.7 # keep in sync with your lockfile/ruff version
     hooks:
       # If you want the formatter, uncomment:
       # - id: ruff-format
@@ -79,13 +79,13 @@ repos:
       - id: ruff
         name: ruff-lint-fix
         args:
-          ["--fix", "--exit-non-zero-on-fix", "--show-fixes", "--unsafe-fixes"]
+          ["--fix", "--exit-non-zero-on-fix", "--show-fixes"]
         stages: [pre-commit] # <-- was [commit]
 
       # Strict linter on push/CI (no fixes)
       - id: ruff
         name: ruff-lint-ci
-        args: ["--show-source"]
+        args: ["--output-format", "full"]
         stages: [pre-push] # <-- was [push]
 
   - repo: local
