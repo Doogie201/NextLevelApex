@@ -5,11 +5,18 @@ set -o pipefail
 PATH="/opt/homebrew/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 umask 077
 
+# Use the system DNS client: the legacy Homebrew dig fails in launchd context.
+dig() { /usr/bin/dig "$@"; }
+
 LOG_DIR="$HOME/Library/Logs/NextLevelApex"
 LOG_FILE="$LOG_DIR/dns-health.log"
 EVENT_LOG="$LOG_DIR/dns-health-events.jsonl"
 STATE_FILE="$LOG_DIR/dns-health.state"
 SELFHEAL_SCRIPT="$HOME/Library/Application Support/NextLevelApex/bin/dns-stack-selfheal.sh"
+SELFHEAL_SUPERVISOR="$HOME/Library/Application Support/NextLevelApex/bin/nextlevelapex-dns-process-supervisor.sh"
+SELFHEAL_LABEL="com.nextlevelapex.dns-selfheal"
+SELFHEAL_PLIST="$HOME/Library/LaunchAgents/${SELFHEAL_LABEL}.plist"
+SELFHEAL_LAUNCHD_LOG="$LOG_DIR/dns-selfheal.launchd.log"
 LOCK_UID="$(id -u)"
 LOCK_ROOT="$LOG_DIR/locks"
 SELFHEAL_LOCK_FILE="$LOCK_ROOT/com.nextlevelapex.dns-selfheal.${LOCK_UID}.lockf"
@@ -40,8 +47,8 @@ COREDNS_BIN="/opt/homebrew/bin/coredns"
 COREDNS_BIN_REAL="/opt/homebrew/Cellar/coredns/1.14.6/bin/coredns"
 COREDNS_BIN_SHA256="b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
 COREFILE="$HOME/Library/Application Support/NextLevelApex/coredns/Corefile"
-PRIMARY_ADDRESS="127.0.0.1"
-PRIMARY_PORT="53053"
+PRIMARY_ADDRESS="192.168.64.2"
+PRIMARY_PORT="53"
 COLIMA_BRIDGE_ADDRESS="192.168.64.2"
 DNSCRYPT_ADDRESS="127.0.0.1"
 DNSCRYPT_PORT="5053"
@@ -60,7 +67,7 @@ EXPECTED_PIHOLE_IMAGE="pihole/pihole@sha256:ee348529cea9601df86ad94d62a39cad2611
 EXPECTED_PIHOLE_IMAGE_ID="sha256:ee348529cea9601df86ad94d62a39cad26117e1eac9e82d8876aa0ec7fe1ba27"
 EXPECTED_PIHOLE_LABEL="dns-stack"
 PIHOLE_PASSWORD_FILE="$HOME/.config/nextlevelapex/pihole_admin_password"
-COLIMA_LABEL="homebrew.mxcl.colima"
+COLIMA_LABEL="sh.brew.colima"
 PF_ANCHOR="com.nextlevelapex.dns"
 PF_ANCHOR_FILE="/etc/pf.anchors/${PF_ANCHOR}"
 PF_ANCHOR_SHA256="e561ed52c5f8278aafa4adc0f0a6e723afad062e033e291db2fcee16d2df798e"
@@ -69,13 +76,13 @@ PF_GUARD_LABEL="com.nextlevelapex.dns-pf"
 PF_GUARD_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
 PF_GUARD_SCRIPT_SHA256="a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
 PF_GUARD_PLIST="/Library/LaunchDaemons/${PF_GUARD_LABEL}.plist"
-PF_GUARD_PLIST_SHA256="c7f5f84158e83232bb01aa1b78d6d41898a2f53906ae8b4525bf389c00b4e702"
+PF_GUARD_PLIST_SHA256="ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_GUARD_LOG="/Library/Logs/NextLevelApex/dns-pf.log"
 PF_ENABLE_LABEL="com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_SCRIPT_SHA256="30490ece8f8946bc1a5672fc96d4a6022e5d4feca4e499eddcdb7b9a72483055"
+PF_ENABLE_SCRIPT_SHA256="bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
 PF_ENABLE_PLIST="/Library/LaunchDaemons/${PF_ENABLE_LABEL}.plist"
-PF_ENABLE_PLIST_SHA256="30302c7bc888e64dc1b9af0e7b1bba46c863e01d092e92e765d4288529a66090"
+PF_ENABLE_PLIST_SHA256="a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_LOG="/Library/Logs/NextLevelApex/dns-pf-enable.log"
 PF_ENABLE_TOKEN_FILE="/var/run/com.nextlevelapex.dns-pf.token"
 PLAINTEXT_PROBE_TARGET="1.1.1.1"
@@ -284,31 +291,43 @@ docker_colima() {
   run_bounded "$EXTERNAL_COMMAND_TIMEOUT_SECONDS" docker --context colima "$@"
 }
 
+dns_probe_timeout() {
+  # Two silent local stages can consume two seconds before encrypted fallback.
+  # Match the five-second outage proof only at the canonical root front door.
+  if [ "$1" = "$FRONTDOOR_ADDRESS" ] && [ "$2" = "$FRONTDOOR_PORT" ]; then
+    printf '5\n'
+  else
+    printf '2\n'
+  fi
+}
+
 dns_a_answer() {
   local server="$1"
   local port="$2"
   local transport="$3"
-  local output
+  local output query_timeout
   local -a transport_args
 
   transport_args=()
   [ "$transport" = "tcp" ] && transport_args=(+tcp)
-  output="$(dig "${transport_args[@]}" +time=2 +tries=1 +short @"$server" -p "$port" example.com A 2>/dev/null || true)"
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
+  output="$(dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +short @"$server" -p "$port" example.com A 2>/dev/null || true)"
   printf '%s\n' "$output" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 }
 
 dns_uncached_probe() {
   local server="$1"
   local port="$2"
-  local transport probe_name output
+  local transport probe_name output query_timeout
   local -a transport_args
 
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
   for transport in udp tcp; do
     transport_args=()
     [ "$transport" = "tcp" ] && transport_args=(+tcp)
     probe_name="nlx-$$-$(date +%s)-${transport}.example.com"
     output="$(
-      dig "${transport_args[@]}" +time=2 +tries=1 +noall +comments \
+      dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +noall +comments \
         @"$server" -p "$port" "$probe_name" A 2>/dev/null
     )" || return 1
     printf '%s\n' "$output" |
@@ -707,7 +726,7 @@ test_coredns_config() {
   expected=".:15053 {
 bind 127.0.0.1
 errors
-forward . 127.0.0.1:53053 127.0.0.1:5053 {
+forward . 192.168.64.2:53 127.0.0.1:5053 {
 policy sequential
 max_fails 0
 max_connect_attempts 2
@@ -802,11 +821,13 @@ dns_query_evidence() {
   local port="$2"
   local transport="$3"
   local name="$4"
+  local query_timeout
   local -a transport_args
 
   transport_args=()
   [ "$transport" = "tcp" ] && transport_args=(+tcp)
-  dig "${transport_args[@]}" +time=2 +tries=1 +noall +answer +comments \
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
+  dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +noall +answer +comments \
     @"$server" -p "$port" "$name" A 2>/dev/null
 }
 
@@ -953,9 +974,9 @@ WEBPASSWORD_FILE=pihole_admin_password"
   expected_mounts="bind|${PIHOLE_PASSWORD_FILE}|/run/secrets/pihole_admin_password|false
 volume|pihole_data|/etc/pihole|true
 volume|pihole_dnsmasq_data|/etc/dnsmasq.d|true"
-  expected_port_bindings="53/tcp|${PRIMARY_ADDRESS}|${PRIMARY_PORT}
+  expected_port_bindings="53/tcp|127.0.0.1|53053
 53/tcp|${COLIMA_BRIDGE_ADDRESS}|53
-53/udp|${PRIMARY_ADDRESS}|${PRIMARY_PORT}
+53/udp|127.0.0.1|53053
 53/udp|${COLIMA_BRIDGE_ADDRESS}|53
 80/tcp|${COLIMA_BRIDGE_ADDRESS}|8080"
 
@@ -1102,7 +1123,9 @@ test_pf_guard() {
   local launch_state loaded_path loaded_program loaded_arguments loaded_interval
   local loaded_stdout loaded_stderr
 
-  launch_state="$(launchctl print "system/${PF_GUARD_LABEL}" 2>/dev/null || true)"
+  PF_GUARD_REASON="missing"
+  launch_state="$(launchctl print "system/${PF_GUARD_LABEL}" 2>/dev/null)" || return 1
+  PF_GUARD_REASON="configuration-mismatch"
   loaded_path="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
   loaded_program="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*program = //p' | head -n 1)"
   loaded_arguments="$(
@@ -1131,7 +1154,7 @@ test_pf_guard() {
     plist_has_label "$PF_GUARD_PLIST" "$PF_GUARD_LABEL" &&
     plist_arg_equals "$PF_GUARD_PLIST" "0" "$PF_GUARD_SCRIPT" &&
     plist_arg_absent "$PF_GUARD_PLIST" "1" &&
-    [ "$(plutil -extract StartInterval raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "10" ] &&
+    [ "$(plutil -extract StartInterval raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "300" ] &&
     [ "$(plutil -extract RunAtLoad raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "true" ] &&
     [ "$(plutil -extract ProcessType raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "Background" ] &&
     [ "$(plutil -extract StandardOutPath raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "$PF_GUARD_LOG" ] &&
@@ -1139,11 +1162,13 @@ test_pf_guard() {
     [ "$loaded_path" = "$PF_GUARD_PLIST" ] &&
     [ "$loaded_program" = "$PF_GUARD_SCRIPT" ] &&
     [ "$loaded_arguments" = "$PF_GUARD_SCRIPT" ] &&
-    [ "$loaded_interval" = "10" ] &&
+    [ "$loaded_interval" = "300" ] &&
     [ "$loaded_stdout" = "$PF_GUARD_LOG" ] &&
-    [ "$loaded_stderr" = "$PF_GUARD_LOG" ] &&
-    { printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*state = running$' ||
-      printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*last exit code = 0$'; }
+    [ "$loaded_stderr" = "$PF_GUARD_LOG" ] || return 1
+  PF_GUARD_REASON="loaded-but-failing"
+  printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*last exit code = 0$' || return 1
+  PF_GUARD_REASON="ok"
+  return 0
 }
 
 test_pf_enable_token_reference() {
@@ -1195,7 +1220,7 @@ test_pf_enable_owner() {
     plist_has_label "$PF_ENABLE_PLIST" "$PF_ENABLE_LABEL" &&
     plist_arg_equals "$PF_ENABLE_PLIST" "0" "$PF_ENABLE_SCRIPT" &&
     plist_arg_absent "$PF_ENABLE_PLIST" "1" &&
-    [ "$(plutil -extract StartInterval raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "10" ] &&
+    [ "$(plutil -extract StartInterval raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "300" ] &&
     [ "$(plutil -extract RunAtLoad raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "true" ] &&
     [ "$(plutil -extract ProcessType raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "Background" ] &&
     [ "$(plutil -extract StandardOutPath raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "$PF_ENABLE_LOG" ] &&
@@ -1203,7 +1228,7 @@ test_pf_enable_owner() {
     [ "$loaded_path" = "$PF_ENABLE_PLIST" ] &&
     [ "$loaded_program" = "$PF_ENABLE_SCRIPT" ] &&
     [ "$loaded_arguments" = "$PF_ENABLE_SCRIPT" ] &&
-    [ "$loaded_interval" = "10" ] &&
+    [ "$loaded_interval" = "300" ] &&
     [ "$loaded_stdout" = "$PF_ENABLE_LOG" ] &&
     [ "$loaded_stderr" = "$PF_ENABLE_LOG" ] &&
     { printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*state = running$' ||
@@ -1408,7 +1433,9 @@ notify_user() {
   if [ "$state" = "ok" ]; then
     [ "$last_state" != "ok" ] && should_notify=true
   else
-    if [ "$last_state" != "$state" ] || [ "$last_reason_hash" != "$reason_hash" ]; then
+    # Alert on a new incident or escalation, not every degraded-state fluctuation.
+    if [ "$last_state" = "ok" ] || [ "$last_state" = "unknown" ] ||
+       { [ "$state" = "fail_closed" ] && [ "$last_state" != "fail_closed" ]; }; then
       should_notify=true
     elif [ $(( now - last_alert )) -ge "$ALERT_INTERVAL_SECONDS" ]; then
       should_notify=true
@@ -1494,10 +1521,72 @@ selfheal_worker_is_active() {
   return 0
 }
 
+test_selfheal_launch_agent_contract() {
+  local launch_state loaded_path loaded_program loaded_arguments
+  local loaded_working_directory loaded_stdout loaded_stderr loaded_path_env
+  local expected_arguments
+
+  [ -x "$SELFHEAL_SCRIPT" ] && [ ! -L "$SELFHEAL_SCRIPT" ] &&
+    [ "$(stat -f %Su "$SELFHEAL_SCRIPT" 2>/dev/null || true)" = "$(id -un)" ] &&
+    [ "$(stat -f %Lp "$SELFHEAL_SCRIPT" 2>/dev/null || true)" = "700" ] &&
+    [ -x "$SELFHEAL_SUPERVISOR" ] && [ ! -L "$SELFHEAL_SUPERVISOR" ] &&
+    [ "$(stat -f %Su "$SELFHEAL_SUPERVISOR" 2>/dev/null || true)" = "$(id -un)" ] &&
+    [ "$(stat -f %Lp "$SELFHEAL_SUPERVISOR" 2>/dev/null || true)" = "700" ] &&
+    [ -f "$SELFHEAL_PLIST" ] && [ ! -L "$SELFHEAL_PLIST" ] &&
+    [ "$(stat -f %Su "$SELFHEAL_PLIST" 2>/dev/null || true)" = "$(id -un)" ] &&
+    [ "$(stat -f %Lp "$SELFHEAL_PLIST" 2>/dev/null || true)" = "644" ] ||
+    return 1
+
+  [ "$(plutil -extract Label raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "$SELFHEAL_LABEL" ] &&
+    [ "$(plutil -extract ProgramArguments.0 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "$SELFHEAL_SUPERVISOR" ] &&
+    [ "$(plutil -extract ProgramArguments.1 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "--timeout" ] &&
+    [ "$(plutil -extract ProgramArguments.2 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "300" ] &&
+    [ "$(plutil -extract ProgramArguments.3 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "--" ] &&
+    [ "$(plutil -extract ProgramArguments.4 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "/bin/zsh" ] &&
+    [ "$(plutil -extract ProgramArguments.5 raw -o - "$SELFHEAL_PLIST" 2>/dev/null || true)" = "$SELFHEAL_SCRIPT" ] ||
+    return 1
+
+  launch_state="$(launchctl print "gui/$(id -u)/${SELFHEAL_LABEL}" 2>/dev/null)" ||
+    return 1
+  loaded_path="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
+  loaded_program="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*program = //p' | head -n 1)"
+  loaded_arguments="$(
+    printf '%s\n' "$launch_state" |
+      awk '
+        /^[[:space:]]*arguments = \{$/ { active=1; next }
+        active && /^[[:space:]]*\}$/ { exit }
+        active { sub(/^[[:space:]]*/, ""); if (length) print }
+      '
+  )"
+  loaded_working_directory="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*working directory = //p' | head -n 1)"
+  loaded_stdout="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*stdout path = //p' | head -n 1)"
+  loaded_stderr="$(printf '%s\n' "$launch_state" | sed -n 's/^[[:space:]]*stderr path = //p' | head -n 1)"
+  loaded_path_env="$(
+    printf '%s\n' "$launch_state" |
+      awk '
+        /^[[:space:]]*environment = \{$/ { active=1; next }
+        active && /^[[:space:]]*\}$/ { exit }
+        active && /^[[:space:]]*PATH => / {
+          sub(/^[[:space:]]*PATH => /, ""); print; exit
+        }
+      '
+  )"
+  expected_arguments="$(printf '%s\n%s\n%s\n%s\n%s\n%s' \
+    "$SELFHEAL_SUPERVISOR" "--timeout" "300" "--" "/bin/zsh" "$SELFHEAL_SCRIPT")"
+
+  [ "$loaded_path" = "$SELFHEAL_PLIST" ] &&
+    [ "$loaded_program" = "$SELFHEAL_SUPERVISOR" ] &&
+    [ "$loaded_arguments" = "$expected_arguments" ] &&
+    [ "$loaded_working_directory" = "$HOME" ] &&
+    [ "$loaded_stdout" = "$SELFHEAL_LAUNCHD_LOG" ] &&
+    [ "$loaded_stderr" = "$SELFHEAL_LAUNCHD_LOG" ] &&
+    [ "$loaded_path_env" = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" ]
+}
+
 trigger_selfheal_async() {
   selfheal_request_state="unavailable"
-  if [ ! -x "$SELFHEAL_SCRIPT" ]; then
-    notes+=("selfheal_missing")
+  if ! test_selfheal_launch_agent_contract; then
+    notes+=("selfheal_job_missing_or_stale")
     return 1
   fi
   if selfheal_coordinator_is_active; then
@@ -1510,9 +1599,14 @@ trigger_selfheal_async() {
     notes+=("selfheal_worker_already_running")
     return 0
   fi
-  nohup "$SELFHEAL_SCRIPT" </dev/null >/dev/null 2>&1 &
-  selfheal_request_state="requested"
-  notes+=("selfheal_triggered_async")
+  compact_file "$SELFHEAL_LAUNCHD_LOG" 131072 1000
+  if launchctl kickstart "gui/$(id -u)/${SELFHEAL_LABEL}" >/dev/null 2>&1; then
+    selfheal_request_state="requested"
+    notes+=("selfheal_job_requested")
+    return 0
+  fi
+  notes+=("selfheal_job_request_failed")
+  return 1
 }
 
 selfheal_notification_status() {
@@ -1861,7 +1955,7 @@ else
       ;;
   esac
   $pf_source_ok || policy_reasons+=("PF source or ordered main-config attachments differ from the exact six-line IPv4/IPv6 policy")
-  $pf_guard_ok || policy_reasons+=("PF root guard is absent or not loaded")
+  $pf_guard_ok || policy_reasons+=("PF root guard status: ${PF_GUARD_REASON:-unknown}")
   $pf_enable_owner_ok || policy_reasons+=("PF enable-token owner, persisted token, or live kernel reference is absent or unproven")
   [ "$pf_live_read" != "mismatch" ] || policy_reasons+=("Live PF rules differ from the canonical anchor")
   [ "$pf_live_read" != "unprivileged" ] || policy_reasons+=("Live PF rules could not be read through the exact read-only sudo policy")

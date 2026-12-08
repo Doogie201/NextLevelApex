@@ -310,7 +310,7 @@ def _base_mapping(
     }
     _add_listener(mapping, "15053")
     _add_listener(mapping, "5053")
-    _add_listener(mapping, "53053")
+    _add_listener(mapping, "53", address="192.168.64.2")
     _add_listener(mapping, "53", address="127.0.0.2")
     _add_blocked_dns(mapping, "1.1.1.1")
     return mapping

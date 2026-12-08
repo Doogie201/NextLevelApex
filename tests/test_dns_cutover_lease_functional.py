@@ -108,7 +108,7 @@ def _wait_until(predicate, timeout: float = 8.0) -> None:
     raise AssertionError("condition did not become true before the deadline")
 
 
-def _process_is_live(pid: int) -> bool:
+def _pid_exists(pid: int) -> bool:
     outcome = subprocess.run(
         ["ps", "-p", str(pid), "-o", "state="],
         text=True,
@@ -116,7 +116,15 @@ def _process_is_live(pid: int) -> bool:
         check=False,
     )
     state = outcome.stdout.strip()
-    return outcome.returncode == 0 and bool(state) and not state.startswith("Z")
+    return outcome.returncode == 0 and bool(state)
+
+
+def _process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def _sentinel_values(path: Path) -> dict[str, str]:
@@ -130,6 +138,54 @@ trap '' TERM
 while :; do sleep 1; done
 '''.strip()
     return ["/bin/sh", "-c", program, "tree", str(pid_file)]
+
+
+def _setsid_term_ignoring_tree(pid_file: Path, *, hold_parent: bool) -> list[str]:
+    parent_action = "while (1) { select(undef, undef, undef, 1) }" if hold_parent else "exit 0"
+    program = rf'''
+use POSIX qw(setsid _exit);
+my $intermediate = fork();
+die "first fork failed: $!" unless defined $intermediate;
+if ($intermediate == 0) {{
+    my $child = fork();
+    die "second fork failed: $!" unless defined $child;
+    _exit(0) if $child != 0;
+    setsid() >= 0 or die "setsid failed: $!";
+    open(my $record, '>', $ARGV[0]) or die "record failed: $!";
+    print {{$record}} "$$ " . getpgrp() . "\n";
+    close($record);
+    open(STDIN, '<', '/dev/null') or die "stdin failed: $!";
+    open(STDOUT, '>', '/dev/null') or die "stdout failed: $!";
+    open(STDERR, '>', '/dev/null') or die "stderr failed: $!";
+    $SIG{{TERM}} = 'IGNORE';
+    while (1) {{ select(undef, undef, undef, 1) }}
+    _exit(0);
+}}
+{parent_action};
+'''.strip()
+    return ["/usr/bin/perl", "-e", program, str(pid_file)]
+
+
+def _pid_and_group(path: Path) -> tuple[int, int]:
+    pid_text, pgid_text = path.read_text(encoding="utf-8").split()
+    return int(pid_text), int(pgid_text)
+
+
+def _single_scope_file(lease: IsolatedLease) -> Path:
+    scope_files = list(lease.temp_root.glob("nlx-dns-cutover.*/command-scope"))
+    assert len(scope_files) == 1
+    return scope_files[0]
+
+
+def _scope_holder_pids(scope_file: Path) -> set[int]:
+    outcome = subprocess.run(
+        ["/usr/sbin/lsof", "-n", "-P", "-F", "p", "--", str(scope_file)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert outcome.returncode == 0, outcome.stderr
+    return {int(line[1:]) for line in outcome.stdout.splitlines() if line.startswith("p")}
 
 
 def _start_tree(lease: IsolatedLease, pid_file: Path, seconds: int = 20) -> subprocess.Popen[str]:
@@ -185,6 +241,188 @@ exit 23
     assert not isolated_lease.sentinel.exists()
 
 
+def test_shell_invocation_survives_nonexecutable_source_recursion(
+    isolated_lease: IsolatedLease,
+) -> None:
+    isolated_lease.script.chmod(0o600)
+
+    outcome = subprocess.run(
+        [
+            "/bin/sh",
+            str(isolated_lease.script),
+            "--seconds",
+            "5",
+            "--",
+            "/usr/bin/true",
+        ],
+        text=True,
+        capture_output=True,
+        timeout=15,
+        env=isolated_lease.env,
+        check=False,
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    assert not isolated_lease.sentinel.exists()
+
+
+def test_normal_completion_drains_setsid_descendant_before_releasing_lease(
+    isolated_lease: IsolatedLease,
+    tmp_path: Path,
+) -> None:
+    escaped_record = tmp_path / "normal-setsid-child"
+
+    outcome = _run(
+        isolated_lease,
+        *_setsid_term_ignoring_tree(escaped_record, hold_parent=False),
+        seconds=15,
+        timeout=25,
+    )
+
+    escaped_pid, escaped_pgid = _pid_and_group(escaped_record)
+    assert escaped_pid == escaped_pgid
+    assert outcome.returncode == 0, outcome.stderr
+    _wait_until(lambda: not _pid_exists(escaped_pid), timeout=12)
+    _wait_until(lambda: not _process_group_exists(escaped_pgid), timeout=12)
+    assert not isolated_lease.sentinel.exists()
+
+
+def test_parent_sigkill_holder_drains_setsid_descendant_before_sentinel_removal(
+    isolated_lease: IsolatedLease,
+    tmp_path: Path,
+) -> None:
+    escaped_record = tmp_path / "sigkill-setsid-child"
+    process = subprocess.Popen(
+        [
+            str(isolated_lease.script),
+            "--seconds",
+            "20",
+            "--",
+            *_setsid_term_ignoring_tree(escaped_record, hold_parent=True),
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=isolated_lease.env,
+    )
+    escaped_pid: int | None = None
+    escaped_pgid: int | None = None
+    try:
+        _wait_until(lambda: escaped_record.exists() and isolated_lease.sentinel.exists())
+        escaped_pid, escaped_pgid = _pid_and_group(escaped_record)
+        assert escaped_pid == escaped_pgid
+        assert _pid_exists(escaped_pid)
+        scope_file = _single_scope_file(isolated_lease)
+        assert stat.S_IMODE(scope_file.stat().st_mode) == 0o600
+        assert scope_file.stat().st_nlink == 1
+        assert escaped_pid in _scope_holder_pids(scope_file)
+
+        process.kill()
+        process.communicate(timeout=20)
+
+        assert process.returncode == -signal.SIGKILL
+        _wait_until(lambda: not _pid_exists(escaped_pid), timeout=12)
+        _wait_until(lambda: not _process_group_exists(escaped_pgid), timeout=12)
+        _wait_until(lambda: not isolated_lease.sentinel.exists(), timeout=12)
+        retry = _run(isolated_lease, "/usr/bin/true", seconds=5, timeout=20)
+        assert retry.returncode == 0, retry.stderr
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        if escaped_pgid is not None and _process_group_exists(escaped_pgid):
+            os.killpg(escaped_pgid, signal.SIGKILL)
+
+
+def test_command_runner_sigkill_drains_double_fork_setsid_descendant(
+    isolated_lease: IsolatedLease,
+    tmp_path: Path,
+) -> None:
+    escaped_record = tmp_path / "runner-sigkill-setsid-child"
+    process = subprocess.Popen(
+        [
+            str(isolated_lease.script),
+            "--seconds",
+            "20",
+            "--",
+            *_setsid_term_ignoring_tree(escaped_record, hold_parent=True),
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=isolated_lease.env,
+    )
+    escaped_pid: int | None = None
+    escaped_pgid: int | None = None
+    try:
+        _wait_until(lambda: escaped_record.exists() and isolated_lease.sentinel.exists())
+        escaped_pid, escaped_pgid = _pid_and_group(escaped_record)
+        owner_files = list(isolated_lease.temp_root.glob("nlx-dns-cutover.*/command-owner"))
+        assert len(owner_files) == 1
+        runner_pid = int(_sentinel_values(owner_files[0])["pid"])
+        assert escaped_pid in _scope_holder_pids(_single_scope_file(isolated_lease))
+
+        os.kill(runner_pid, signal.SIGKILL)
+        _, stderr = process.communicate(timeout=20)
+
+        assert process.returncode == 75, stderr
+        _wait_until(lambda: not _pid_exists(escaped_pid), timeout=12)
+        _wait_until(lambda: not _process_group_exists(escaped_pgid), timeout=12)
+        _wait_until(lambda: not isolated_lease.sentinel.exists(), timeout=12)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        if escaped_pgid is not None and _process_group_exists(escaped_pgid):
+            os.killpg(escaped_pgid, signal.SIGKILL)
+
+
+def test_ambiguous_scope_failure_retains_blocking_sentinel_evidence(
+    isolated_lease: IsolatedLease,
+    tmp_path: Path,
+) -> None:
+    escaped_record = tmp_path / "ambiguous-scope-child"
+    process = subprocess.Popen(
+        [
+            str(isolated_lease.script),
+            "--seconds",
+            "20",
+            "--",
+            *_setsid_term_ignoring_tree(escaped_record, hold_parent=True),
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=isolated_lease.env,
+    )
+    escaped_pid: int | None = None
+    escaped_pgid: int | None = None
+    try:
+        _wait_until(lambda: escaped_record.exists() and isolated_lease.sentinel.exists())
+        escaped_pid, escaped_pgid = _pid_and_group(escaped_record)
+        scope_file = _single_scope_file(isolated_lease)
+        assert escaped_pid in _scope_holder_pids(scope_file)
+
+        scope_file.chmod(0o644)
+        _, stderr = process.communicate(timeout=15)
+
+        assert process.returncode == 75, stderr
+        assert _pid_exists(escaped_pid)
+        assert isolated_lease.sentinel.exists()
+        assert stat.S_IMODE(isolated_lease.sentinel.stat().st_mode) == 0o400
+        blocked = _run(isolated_lease, "/usr/bin/true", seconds=5)
+        assert blocked.returncode == 73
+        assert "unsafe or ambiguous" in blocked.stderr
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        if escaped_pgid is not None and _process_group_exists(escaped_pgid):
+            os.killpg(escaped_pgid, signal.SIGKILL)
+            _wait_until(lambda: not _pid_exists(escaped_pid), timeout=12)
+        isolated_lease.sentinel.unlink(missing_ok=True)
+
+
 def test_internal_holder_cannot_be_spoofed_by_legacy_environment_flag(
     isolated_lease: IsolatedLease,
     tmp_path: Path,
@@ -206,6 +444,9 @@ def test_internal_holder_cannot_be_spoofed_by_legacy_environment_flag(
             "1",
             str(session / "command-owner"),
             str(session),
+            str(session / "command-scope"),
+            "1",
+            "1",
         ],
         text=True,
         capture_output=True,
@@ -233,7 +474,7 @@ def test_expiry_kills_term_ignoring_command_group_and_releases_all_locks(
 
     assert outcome.returncode == 75, outcome.stderr
     child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-    _wait_until(lambda: not _process_is_live(child_pid))
+    _wait_until(lambda: not _pid_exists(child_pid))
     assert not isolated_lease.sentinel.exists()
     retry = _run(isolated_lease, "/usr/bin/true", seconds=5)
     assert retry.returncode == 0, retry.stderr
@@ -251,7 +492,7 @@ def test_wrapper_termination_kills_entire_group_and_second_lease_succeeds(
         process.terminate()
         status, _, stderr = _finish_process(process)
         assert status == 130, stderr
-        _wait_until(lambda: not _process_is_live(child_pid))
+        _wait_until(lambda: not _pid_exists(child_pid))
         _wait_until(lambda: not isolated_lease.sentinel.exists())
         retry = _run(isolated_lease, "/usr/bin/true", seconds=5)
         assert retry.returncode == 0, retry.stderr
@@ -261,7 +502,7 @@ def test_wrapper_termination_kills_entire_group_and_second_lease_succeeds(
             process.communicate(timeout=5)
 
 
-def test_holder_loss_kills_group_then_next_lease_quarantines_stale_evidence(
+def test_holder_loss_is_cleaned_by_original_wrapper_after_exact_drain(
     isolated_lease: IsolatedLease,
     tmp_path: Path,
 ) -> None:
@@ -274,18 +515,13 @@ def test_holder_loss_kills_group_then_next_lease_quarantines_stale_evidence(
         os.kill(holder_pid, signal.SIGKILL)
         status, _, stderr = _finish_process(process)
         assert status == 75, stderr
-        _wait_until(lambda: not _process_is_live(child_pid))
-        assert isolated_lease.sentinel.exists()
+        _wait_until(lambda: not _pid_exists(child_pid))
+        _wait_until(lambda: not isolated_lease.sentinel.exists())
 
         retry = _run(isolated_lease, "/usr/bin/true", seconds=5)
         assert retry.returncode == 0, retry.stderr
         assert not isolated_lease.sentinel.exists()
-        quarantined = list(isolated_lease.quarantine.glob("sentinel.*"))
-        evidence = list(isolated_lease.quarantine.glob("sentinel.*.evidence"))
-        raw_sentinels = [path for path in quarantined if not path.name.endswith(".evidence")]
-        assert len(raw_sentinels) == 1
-        assert len(evidence) == 1
-        assert "reason=owner_dead" in evidence[0].read_text(encoding="utf-8")
+        assert not isolated_lease.quarantine.exists()
     finally:
         if process.poll() is None:
             process.kill()
@@ -302,9 +538,9 @@ def test_parent_sigkill_is_recovered_by_holder_without_process_escape(
         _wait_until(lambda: child_pid_file.exists() and isolated_lease.sentinel.exists())
         child_pid = int(child_pid_file.read_text(encoding="utf-8"))
         process.kill()
-        process.communicate(timeout=5)
+        process.communicate(timeout=20)
         assert process.returncode == -signal.SIGKILL
-        _wait_until(lambda: not _process_is_live(child_pid), timeout=8)
+        _wait_until(lambda: not _pid_exists(child_pid), timeout=12)
         _wait_until(lambda: not isolated_lease.sentinel.exists(), timeout=8)
         retry = _run(isolated_lease, "/usr/bin/true", seconds=5)
         assert retry.returncode == 0, retry.stderr
@@ -351,7 +587,7 @@ def test_ambiguous_or_corrupt_active_sentinel_stops_command_and_remains_blocked(
         isolated_lease.sentinel.unlink(missing_ok=True)
 
 
-def test_expired_dead_exact_sentinel_is_atomically_quarantined_with_evidence(
+def test_expired_dead_exact_sentinel_is_quarantined_and_persistently_blocked(
     isolated_lease: IsolatedLease,
 ) -> None:
     now = int(time.time())
@@ -376,9 +612,10 @@ def test_expired_dead_exact_sentinel_is_atomically_quarantined_with_evidence(
 
     outcome = _run(isolated_lease, "/usr/bin/true", seconds=5)
 
-    assert outcome.returncode == 0, outcome.stderr
-    assert "stale sentinel quarantined" in outcome.stderr
-    assert not sentinel.exists()
+    assert outcome.returncode == 73, outcome.stderr
+    assert "stale sentinel quarantined but remains blocked" in outcome.stderr
+    assert sentinel.exists()
+    assert "state=unresolved_stale_lease" in sentinel.read_text(encoding="utf-8")
     raw = [
         path
         for path in isolated_lease.quarantine.glob("sentinel.*")
@@ -391,6 +628,10 @@ def test_expired_dead_exact_sentinel_is_atomically_quarantined_with_evidence(
     evidence_text = evidence[0].read_text(encoding="utf-8")
     assert "reason=expired_owner_dead" in evidence_text
     assert "source_sha256=" in evidence_text
+
+    second = _run(isolated_lease, "/usr/bin/true", seconds=5)
+    assert second.returncode == 73
+    assert "unsafe or ambiguous" in second.stderr
 
 
 def test_second_lease_is_refused_while_first_owns_kernel_locks(

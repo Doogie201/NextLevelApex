@@ -15,12 +15,12 @@ PF_ANCHOR_SHA256 = "e561ed52c5f8278aafa4adc0f0a6e723afad062e033e291db2fcee16d2df
 PF_GUARD_PROGRAM = "/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
 PF_GUARD_PROGRAM_SHA256 = "a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
 PF_GUARD_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.dns-pf.plist"
-PF_GUARD_PLIST_SHA256 = "c7f5f84158e83232bb01aa1b78d6d41898a2f53906ae8b4525bf389c00b4e702"
+PF_GUARD_PLIST_SHA256 = "ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_ENABLE_LABEL = "com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_PROGRAM = "/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_PROGRAM_SHA256 = "30490ece8f8946bc1a5672fc96d4a6022e5d4feca4e499eddcdb7b9a72483055"
+PF_ENABLE_PROGRAM_SHA256 = "bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
 PF_ENABLE_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.dns-pf-enable.plist"
-PF_ENABLE_PLIST_SHA256 = "30302c7bc888e64dc1b9af0e7b1bba46c863e01d092e92e765d4288529a66090"
+PF_ENABLE_PLIST_SHA256 = "a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_TOKEN = "/var/run/com.nextlevelapex.dns-pf.token"
 FRONTDOOR_LABEL = "com.nextlevelapex.coredns-frontdoor"
 FRONTDOOR_PROGRAM = "/Library/Application Support/NextLevelApex/coredns-frontdoor/coredns"
@@ -31,7 +31,7 @@ FRONTDOOR_ALIAS_PLIST = "/Library/LaunchDaemons/com.nextlevelapex.lo0-alias.plis
 FRONTDOOR_PROGRAM_SHA256 = "b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
 FRONTDOOR_CONFIG_SHA256 = "6a748e43107abdbf9b16338a9af1579a2c1ec97b8007d500b0e48a179c6bb015"
 FRONTDOOR_PLIST_SHA256 = "9f5e70889c963c0a7feb91c305bb7a3dcca77b55a3c3f81bb3ae35b2018086ad"
-FRONTDOOR_ALIAS_PLIST_SHA256 = "c69bddb2c18f247feff39f753869106aedd58a7042c57d8b4b880f0cf9d3043d"
+FRONTDOOR_ALIAS_PLIST_SHA256 = "dc0d9a143cda606944f2417a5bb1483410b3979ebd6e80bcd81d0d18ac88f65e"
 PIHOLE_BRIDGE_ADDRESS = "192.168.64.2"
 PLAINTEXT_IPV4_PROBE = "1.1.1.1"
 PLAINTEXT_IPV6_PROBE = "2606:4700:4700::1111"
@@ -73,6 +73,8 @@ Runner: TypeAlias = Callable[[list[str], int], CommandResult | None]
 
 
 def _run_command(cmd: list[str], timeout: int = 2) -> CommandResult | None:
+    if cmd and cmd[0] == "dig":
+        cmd = ["/usr/bin/dig", *cmd[1:]]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -631,7 +633,7 @@ def collect_dns_summary(runner: Runner | None = None) -> DiagnoseSummary:
     else:
         running_names = {ln.strip() for ln in ps_res.stdout.splitlines() if ln.strip()}
         if "pihole" in running_names:
-            pihole_listener = _probe_dns_listener(run, "53053")
+            pihole_listener = _probe_dns_listener(run, "53", address="192.168.64.2")
             pihole = "reachable" if pihole_listener == "ok" else "unavailable"
             up_res = run(
                 [

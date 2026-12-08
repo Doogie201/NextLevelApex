@@ -11,7 +11,12 @@
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
-    <integer>10</integer>
+    <integer>300</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/etc/pf.conf</string>
+        <string>/etc/pf.anchors/com.nextlevelapex.dns</string>
+    </array>
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>

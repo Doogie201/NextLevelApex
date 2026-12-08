@@ -2697,8 +2697,9 @@ def validate_dns_stack(settings: DNSSettings, require_default_resolver: bool) ->
     if not pihole_loopback_udp_ok or not pihole_loopback_tcp_ok:
         messages.append(
             (
-                Severity.ERROR,
-                "Pi-hole is not published over both UDP and TCP on 127.0.0.1:53053.",
+                Severity.WARNING,
+                "Optional Lima loopback relay at 127.0.0.1:53053 is unavailable; "
+                "the active DNS primary uses the Pi-hole bridge endpoint.",
             )
         )
     if not pihole_admin_ok:
@@ -3463,7 +3464,7 @@ def render_coredns_config(settings: DNSSettings, listen_port: int | None = None)
     rendered = template.render(
         LISTEN_ADDRESS=settings.coredns_address,
         LISTEN_PORT=settings.coredns_port if listen_port is None else listen_port,
-        PIHOLE_UPSTREAM=f"{settings.pihole_loopback_ip}:{settings.pihole_loopback_port}",
+        PIHOLE_UPSTREAM=f"{settings.resolver_ip}:53",
         DNSCRYPT_UPSTREAM=(f"{settings.dnscrypt_proxy_address}:{settings.dnscrypt_proxy_port}"),
     )
     return f"{rendered.rstrip()}\n"
@@ -3654,7 +3655,7 @@ def validate_coredns_config(
         evidence["error"] = "expected exactly one forward directive"
         return evidence
     if not re.fullmatch(
-        r"forward \. 127\.0\.0\.1:53053 127\.0\.0\.1:5053 \{",
+        r"forward \. 192\.168\.64\.2:53 127\.0\.0\.1:5053 \{",
         forward_lines[0],
     ):
         evidence["error"] = "forward upstreams are not in canonical primary/fallback order"
@@ -3669,7 +3670,7 @@ def validate_coredns_config(
         ".:15053 {",
         "bind 127.0.0.1",
         "errors",
-        "forward . 127.0.0.1:53053 127.0.0.1:5053 {",
+        "forward . 192.168.64.2:53 127.0.0.1:5053 {",
         "policy sequential",
         "max_fails 0",
         "max_connect_attempts 2",
@@ -4857,8 +4858,6 @@ def validate_pihole_endpoints(settings: DNSSettings) -> dict[str, Any]:
     return {
         "success": _successful_dns_answer(bridge_udp)
         and _successful_dns_answer(bridge_tcp)
-        and _successful_dns_answer(loopback_udp)
-        and _successful_dns_answer(loopback_tcp)
         and _successful_http_status(admin, 200),
         "bridge_udp": _serialize_command(bridge_udp),
         "bridge_tcp": _serialize_command(bridge_tcp),
@@ -4901,6 +4900,8 @@ def _successful_http_status(result: CommandOutcome, expected_status: int) -> boo
 
 
 def _run(cmd: list[str], timeout: int) -> CommandOutcome:
+    if cmd and cmd[0] == "dig":
+        cmd = ["/usr/bin/dig", *cmd[1:]]
     try:
         completed = subprocess.run(
             cmd,

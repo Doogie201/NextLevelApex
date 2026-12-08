@@ -9,6 +9,7 @@ readonly SENTINEL="$HOME/Library/Application Support/NextLevelApex/.dns-cutover-
 readonly MIN_LEASE_SECONDS=60
 readonly MAX_LEASE_SECONDS=7200
 readonly COMMAND_TERM_GRACE_SECONDS=2
+readonly COMMAND_KILL_DRAIN_SECONDS=10
 LOCK_UID="$(id -u)"
 readonly LOCK_UID
 readonly LOCK_ROOT="$HOME/Library/Logs/NextLevelApex/locks"
@@ -64,6 +65,15 @@ process_group_is_active()
 {
     active_pgid="$1"
     kill -0 -- "-$active_pgid" 2>/dev/null
+}
+
+process_group_is_absent()
+{
+    absent_pgid="$1"
+    is_uint "$absent_pgid" && [ "$absent_pgid" -gt 1 ] || return 1
+    group_processes="$(LC_ALL=C ps -axo pid=,pgid= 2>/dev/null)" || return 1
+    ! printf '%s\n' "$group_processes" |
+        awk -v wanted="$absent_pgid" '$2 == wanted { found=1 } END { exit(found ? 0 : 1) }'
 }
 
 load_sentinel_schema()
@@ -168,6 +178,17 @@ sentinel_is_owned_by_holder()
         sentinel_owner_process_matches
 }
 
+sentinel_is_exact_dead_holder_lease()
+{
+    expected_owner_pid="$1"
+    expected_token="$2"
+
+    load_sentinel_schema || return 1
+    [ "$sentinel_owner_pid" = "$expected_owner_pid" ] &&
+        [ "$sentinel_token" = "$expected_token" ] &&
+        ! process_identity_matches "$sentinel_owner_pid" "$sentinel_owner_started"
+}
+
 prepare_sentinel_for_acquisition()
 {
     if [ ! -e "$SENTINEL" ] && [ ! -L "$SENTINEL" ]; then
@@ -216,9 +237,11 @@ prepare_sentinel_for_acquisition()
     quarantine_target="$quarantine_dir/sentinel.${stale_now}.${quarantine_id}"
     quarantine_evidence="${quarantine_target}.evidence"
     quarantine_evidence_stage="${quarantine_evidence}.tmp.$$"
+    blocking_stage="${SENTINEL}.blocked.tmp.$$"
     [ ! -e "$quarantine_target" ] && [ ! -L "$quarantine_target" ] &&
         [ ! -e "$quarantine_evidence" ] && [ ! -L "$quarantine_evidence" ] &&
-        [ ! -e "$quarantine_evidence_stage" ] && [ ! -L "$quarantine_evidence_stage" ] ||
+        [ ! -e "$quarantine_evidence_stage" ] && [ ! -L "$quarantine_evidence_stage" ] &&
+        [ ! -e "$blocking_stage" ] && [ ! -L "$blocking_stage" ] ||
         return 73
 
     set -C
@@ -236,6 +259,21 @@ prepare_sentinel_for_acquisition()
     fi
     set +C
     chmod 600 "$quarantine_evidence_stage" || return 73
+    set -C
+    if ! printf '%s\n' \
+        "version=1" \
+        "state=unresolved_stale_lease" \
+        "quarantined_epoch=$stale_now" \
+        "source_sha256=$stale_sha256" >"$blocking_stage"; then
+        set +C
+        rm -f -- "$quarantine_evidence_stage"
+        return 73
+    fi
+    set +C
+    chmod 600 "$blocking_stage" || {
+        rm -f -- "$quarantine_evidence_stage" "$blocking_stage"
+        return 73
+    }
 
     load_sentinel_schema &&
         [ "$sentinel_owner_pid" = "$stale_owner_pid" ] &&
@@ -244,22 +282,37 @@ prepare_sentinel_for_acquisition()
         ! process_identity_matches "$sentinel_owner_pid" "$sentinel_owner_started" &&
         [ "$(shasum -a 256 "$SENTINEL" | awk '{print $1}')" = "$stale_sha256" ] || {
         rm -f -- "$quarantine_evidence_stage"
+        rm -f -- "$blocking_stage"
         printf '%s\n' "cutover lease refused: stale sentinel changed during quarantine proof" >&2
         return 75
     }
 
-    if ! mv "$SENTINEL" "$quarantine_target"; then
-        rm -f -- "$quarantine_evidence_stage"
+    # Preserve the original inode before atomically replacing the sentinel with
+    # an intentionally non-active blocking record. There is never a path-absent
+    # crash window in which another cutover could start without proving the old
+    # authenticated command scope empty.
+    if ! ln "$SENTINEL" "$quarantine_target"; then
+        rm -f -- "$quarantine_evidence_stage" "$blocking_stage"
         return 75
     fi
     if [ ! -f "$quarantine_target" ] || [ -L "$quarantine_target" ] ||
         [ "$(shasum -a 256 "$quarantine_target" | awk '{print $1}')" != "$stale_sha256" ]; then
+        rm -f -- "$blocking_stage"
         printf '%s\n' "cutover lease refused: quarantined sentinel evidence could not be verified" >&2
         return 73
     fi
-    mv "$quarantine_evidence_stage" "$quarantine_evidence" || return 73
+    if ! mv "$quarantine_evidence_stage" "$quarantine_evidence"; then
+        rm -f -- "$blocking_stage"
+        return 73
+    fi
+    mv "$blocking_stage" "$SENTINEL" || return 73
+    [ -f "$SENTINEL" ] && [ ! -L "$SENTINEL" ] &&
+        [ "$(stat -f %Su "$SENTINEL" 2>/dev/null || true)" = "$(id -un)" ] &&
+        [ "$(stat -f %Lp "$SENTINEL" 2>/dev/null || true)" = "600" ] &&
+        grep -Fqx "state=unresolved_stale_lease" "$SENTINEL" || return 73
     printf '%s\n' \
-        "cutover stale sentinel quarantined: $quarantine_target evidence=$quarantine_evidence" >&2
+        "cutover stale sentinel quarantined but remains blocked pending operator verification: $quarantine_target evidence=$quarantine_evidence" >&2
+    return 73
 }
 
 load_command_owner()
@@ -308,6 +361,162 @@ command_group_is_active_from_record()
     process_group_is_active "$command_owner_pgid"
 }
 
+scope_file_is_exact()
+{
+    exact_scope_file="$1"
+    exact_scope_token="$2"
+    exact_scope_owner_pid="$3"
+    exact_scope_owner_started="$4"
+    exact_scope_dev="$5"
+    exact_scope_inode="$6"
+
+    [ -f "$exact_scope_file" ] && [ ! -L "$exact_scope_file" ] || return 1
+    [ "$(stat -f %Su "$exact_scope_file" 2>/dev/null || true)" = "$(id -un)" ] &&
+        [ "$(stat -f %Lp "$exact_scope_file" 2>/dev/null || true)" = "600" ] &&
+        [ "$(stat -f %l "$exact_scope_file" 2>/dev/null || true)" = "1" ] &&
+        [ "$(stat -f %d "$exact_scope_file" 2>/dev/null || true)" = "$exact_scope_dev" ] &&
+        [ "$(stat -f %i "$exact_scope_file" 2>/dev/null || true)" = "$exact_scope_inode" ] ||
+        return 1
+    exact_scope_content="$(/bin/cat "$exact_scope_file" 2>/dev/null)" || return 1
+    exact_scope_expected="$(printf '%s\n' \
+        "version=1" \
+        "owner_pid=$exact_scope_owner_pid" \
+        "owner_started_epoch=$exact_scope_owner_started" \
+        "lease_token=$exact_scope_token")"
+    [ "$exact_scope_content" = "$exact_scope_expected" ] || return 1
+    [ "$(awk 'END { print NR }' "$exact_scope_file" 2>/dev/null || true)" = "4" ] &&
+        [ "$(tail -c 1 "$exact_scope_file" 2>/dev/null | od -An -tuC | tr -d '[:space:]')" = "10" ]
+}
+
+scope_fd_matches_file()
+{
+    exact_scope_fd="$1"
+    exact_scope_file="$2"
+    exact_scope_inode="$3"
+
+    # macOS devfs gives /dev/fd/N its own device number while preserving the
+    # underlying vnode inode. The path's device and inode are checked separately.
+    [ "$(stat -f %i "/dev/fd/$exact_scope_fd" 2>/dev/null || true)" = \
+        "$exact_scope_inode" ] &&
+        [ "$(stat -f %i "$exact_scope_file" 2>/dev/null || true)" = \
+        "$exact_scope_inode" ]
+}
+
+scope_holder_pids()
+{
+    scope_file_is_exact "$command_scope_file" "$lease_token" \
+        "$scope_owner_pid" "$scope_owner_started" \
+        "$command_scope_dev" "$command_scope_inode" || return 1
+
+    set +e
+    scope_lsof_output="$(/usr/sbin/lsof -n -P -F p -- "$command_scope_file" 2>/dev/null)"
+    scope_lsof_status=$?
+    set -e
+    scope_file_is_exact "$command_scope_file" "$lease_token" \
+        "$scope_owner_pid" "$scope_owner_started" \
+        "$command_scope_dev" "$command_scope_inode" || return 1
+
+    case "$scope_lsof_status" in
+        0) ;;
+        1)
+            [ -z "$scope_lsof_output" ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$scope_lsof_output" ]; then
+        scope_lsof_invalid="$(printf '%s\n' "$scope_lsof_output" |
+            awk '!/^p[0-9]+$/ && !/^f/ { print; exit }')"
+        [ -z "$scope_lsof_invalid" ] || return 1
+    fi
+    printf '%s\n' "$scope_lsof_output" |
+        awk '/^p[0-9]+$/ { print substr($0, 2) }' |
+        sort -n -u
+}
+
+scope_holders_are_absent()
+{
+    active_scope_pids="$(scope_holder_pids)" || return 1
+    [ -z "$active_scope_pids" ]
+}
+
+recorded_group_is_absent()
+{
+    expected_command_token="$1"
+    if ! load_command_owner "$expected_command_token"; then
+        [ ! -e "$command_owner_file" ] && [ ! -L "$command_owner_file" ]
+        return
+    fi
+    process_group_is_absent "$command_owner_pgid"
+}
+
+command_containment_is_absent()
+{
+    expected_command_token="$1"
+    scope_holders_are_absent && recorded_group_is_absent "$expected_command_token"
+}
+
+signal_recorded_group()
+{
+    expected_command_token="$1"
+    containment_signal="$2"
+    if ! load_command_owner "$expected_command_token"; then
+        [ ! -e "$command_owner_file" ] && [ ! -L "$command_owner_file" ]
+        return
+    fi
+    containment_self_pgid="$(process_group_id "$$")"
+    is_uint "$command_owner_pgid" &&
+        [ "$command_owner_pgid" -gt 1 ] &&
+        [ "$command_owner_pgid" != "$containment_self_pgid" ] || return 1
+    process_group_is_active "$command_owner_pgid" || return 0
+    kill "-$containment_signal" -- "-$command_owner_pgid" 2>/dev/null || true
+}
+
+signal_scope_holders()
+{
+    containment_signal="$1"
+    active_scope_pids="$(scope_holder_pids)" || return 1
+    for scope_pid in $active_scope_pids; do
+        is_uint "$scope_pid" && [ "$scope_pid" -gt 1 ] && [ "$scope_pid" != "$$" ] ||
+            return 1
+        scope_pid_started="$(process_start_epoch "$scope_pid")"
+        is_uint "$scope_pid_started" || continue
+        refreshed_scope_pids="$(scope_holder_pids)" || return 1
+        if printf '%s\n' "$refreshed_scope_pids" |
+            awk -v wanted="$scope_pid" '$1 == wanted { found=1 } END { exit(found ? 0 : 1) }' &&
+            process_identity_matches "$scope_pid" "$scope_pid_started"; then
+            kill "-$containment_signal" "$scope_pid" 2>/dev/null || true
+        fi
+    done
+}
+
+signal_command_containment()
+{
+    expected_command_token="$1"
+    containment_signal="$2"
+    containment_signal_failed=0
+    signal_recorded_group "$expected_command_token" "$containment_signal" ||
+        containment_signal_failed=1
+    signal_scope_holders "$containment_signal" || containment_signal_failed=1
+    [ "$containment_signal_failed" -eq 0 ]
+}
+
+drain_command_containment_phase()
+{
+    expected_command_token="$1"
+    containment_signal="$2"
+    containment_seconds="$3"
+
+    while [ "$containment_seconds" -gt 0 ]; do
+        command_containment_is_absent "$expected_command_token" && return 0
+        signal_command_containment "$expected_command_token" "$containment_signal" ||
+            return 1
+        command_containment_is_absent "$expected_command_token" && return 0
+        sleep 1
+        containment_seconds=$(( containment_seconds - 1 ))
+    done
+    command_containment_is_absent "$expected_command_token"
+}
+
 load_command_status()
 {
     expected_status_token="$1"
@@ -333,31 +542,14 @@ load_command_status()
         [ "$recorded_command_status" -le 255 ]
 }
 
-terminate_group_by_id()
-{
-    terminate_pgid="$1"
-    terminate_self_pgid="$(process_group_id "$$")"
-    is_uint "$terminate_pgid" &&
-        [ "$terminate_pgid" -gt 1 ] &&
-        [ "$terminate_pgid" != "$terminate_self_pgid" ] || return 1
-    process_group_is_active "$terminate_pgid" || return 0
-    kill -TERM -- "-$terminate_pgid" 2>/dev/null || true
-    terminate_remaining="$COMMAND_TERM_GRACE_SECONDS"
-    while [ "$terminate_remaining" -gt 0 ]; do
-        process_group_is_active "$terminate_pgid" || return 0
-        sleep 1
-        terminate_remaining=$(( terminate_remaining - 1 ))
-    done
-    if process_group_is_active "$terminate_pgid"; then
-        kill -KILL -- "-$terminate_pgid" 2>/dev/null || true
-    fi
-}
-
 terminate_recorded_command()
 {
     expected_command_token="$1"
-    load_command_owner "$expected_command_token" || return 0
-    terminate_group_by_id "$command_owner_pgid" || true
+    command_containment_is_absent "$expected_command_token" && return 0
+    drain_command_containment_phase "$expected_command_token" TERM \
+        "$COMMAND_TERM_GRACE_SECONDS" && return 0
+    drain_command_containment_phase "$expected_command_token" KILL \
+        "$COMMAND_KILL_DRAIN_SECONDS"
 }
 
 fd_matches_lock_path()
@@ -392,13 +584,64 @@ inherited_cutover_locks_are_exact()
         path_lock_is_held "$SELFHEAL_WORKER_LOCK"
 }
 
+create_command_scope()
+{
+    command_scope_stage="${command_scope_file}.tmp.$$"
+    [ ! -e "$command_scope_file" ] && [ ! -L "$command_scope_file" ] &&
+        [ ! -e "$command_scope_stage" ] && [ ! -L "$command_scope_stage" ] ||
+        return 1
+
+    set -C
+    if ! printf '%s\n' \
+        "version=1" \
+        "owner_pid=$scope_owner_pid" \
+        "owner_started_epoch=$scope_owner_started" \
+        "lease_token=$lease_token" >"$command_scope_stage"; then
+        set +C
+        return 1
+    fi
+    set +C
+    chmod 600 "$command_scope_stage" || return 1
+    ln "$command_scope_stage" "$command_scope_file" || return 1
+    rm -f -- "$command_scope_stage"
+    command_scope_dev="$(stat -f %d "$command_scope_file" 2>/dev/null || true)"
+    command_scope_inode="$(stat -f %i "$command_scope_file" 2>/dev/null || true)"
+    is_uint "$command_scope_dev" && is_uint "$command_scope_inode" &&
+        scope_file_is_exact "$command_scope_file" "$lease_token" \
+            "$scope_owner_pid" "$scope_owner_started" \
+            "$command_scope_dev" "$command_scope_inode"
+}
+
 holder_cleanup()
 {
-    terminate_recorded_command "$lease_token"
-    if sentinel_is_owned_by_holder "$$" "$lease_token"; then
-        rm -f -- "$SENTINEL"
+    holder_command_drained=0
+    if terminate_recorded_command "$lease_token"; then
+        holder_command_drained=1
+    else
+        printf '%s\n' \
+            "cutover lease cleanup retained the sentinel: command scope did not drain" >&2
+        if sentinel_is_owned_by_holder "$$" "$lease_token"; then
+            # A syntactically valid dead-owner sentinel would normally be eligible
+            # for automatic quarantine. Make a failed containment proof explicitly
+            # ambiguous so a later lease cannot auto-clear the evidence and run
+            # alongside an unproven descendant.
+            chmod 400 "$SENTINEL" 2>/dev/null || true
+        fi
+    fi
+    if [ "$holder_command_drained" -eq 1 ] &&
+        sentinel_is_owned_by_holder "$$" "$lease_token"; then
+        rm -f -- "$SENTINEL" || true
     fi
     rm -f -- "${SENTINEL}.tmp.$$"
+
+    if [ "$holder_command_drained" -eq 1 ] &&
+        ! process_identity_matches "$lease_parent_pid" "$lease_parent_started" &&
+        [ ! -e "$SENTINEL" ] && [ ! -L "$SENTINEL" ]; then
+        rm -f -- "$ready_file" "$session_dir/command-ready" \
+            "$session_dir/command-go" "$command_owner_file" \
+            "$session_dir/command-status" "$command_scope_file"
+        rmdir -- "$session_dir" >/dev/null 2>&1 || true
+    fi
 }
 
 run_holder()
@@ -410,6 +653,11 @@ run_holder()
     lease_parent_started="$5"
     command_owner_file="$6"
     session_dir="$7"
+    command_scope_file="$8"
+    command_scope_dev="$9"
+    command_scope_inode="${10}"
+    scope_owner_pid="$lease_parent_pid"
+    scope_owner_started="$lease_parent_started"
     sentinel_parent="$(dirname -- "$SENTINEL")"
 
     case "$lease_token" in
@@ -423,11 +671,15 @@ run_holder()
     [ -d "$session_dir" ] && [ ! -L "$session_dir" ] &&
         [ "$(stat -f %Su "$session_dir" 2>/dev/null || true)" = "$(id -un)" ] &&
         [ "$(stat -f %Lp "$session_dir" 2>/dev/null || true)" = "700" ] || exit 73
-    case "$ready_file:$command_owner_file" in
-        "$session_dir"/*:"$session_dir"/*) ;;
+    case "$ready_file:$command_owner_file:$command_scope_file" in
+        "$session_dir"/*:"$session_dir"/*:"$session_dir"/*) ;;
         *) exit 64 ;;
     esac
     inherited_cutover_locks_are_exact || exit 73
+    is_uint "$command_scope_dev" && is_uint "$command_scope_inode" || exit 64
+    scope_file_is_exact "$command_scope_file" "$lease_token" \
+        "$scope_owner_pid" "$scope_owner_started" \
+        "$command_scope_dev" "$command_scope_inode" || exit 73
     process_identity_matches "$lease_parent_pid" "$lease_parent_started" || exit 75
     [ -d "$sentinel_parent" ] && [ ! -L "$sentinel_parent" ] || exit 73
 
@@ -471,6 +723,9 @@ run_holder()
     while [ "$(date +%s)" -lt "$expires_epoch" ]; do
         if ! process_identity_matches "$lease_parent_pid" "$lease_parent_started" ||
             ! inherited_cutover_locks_are_exact ||
+            ! scope_file_is_exact "$command_scope_file" "$lease_token" \
+                "$scope_owner_pid" "$scope_owner_started" \
+                "$command_scope_dev" "$command_scope_inode" ||
             ! sentinel_is_exact_active_lease "$$" "$lease_token"; then
             exit 75
         fi
@@ -488,14 +743,29 @@ run_command_runner()
     runner_status_file="$5"
     runner_parent_pid="$6"
     runner_parent_started="$7"
-    shift 7
+    command_scope_file="$8"
+    command_scope_dev="$9"
+    command_scope_inode="${10}"
+    scope_owner_pid="$runner_parent_pid"
+    scope_owner_started="$runner_parent_started"
+    shift 10
 
-    # The wrapped command must never inherit the lock FDs or internal authority flags.
-    exec 6<&- 7>&- 8>&- 9>&-
+    # The wrapped command must never inherit the watchdog lock FDs or internal
+    # authority flags. FD 5 is then deliberately reserved as its authenticated
+    # descendant scope and remains open across exec/fork, including setsid.
+    exec 5<&- 6<&- 7>&- 8>&- 9>&-
     unset NLX_DNS_CUTOVER_LOCK_PHASE NLX_DNS_CUTOVER_ALL_LOCKS_HELD
     is_uint "$runner_parent_pid" && is_uint "$runner_parent_started" || exit 64
+    is_uint "$command_scope_dev" && is_uint "$command_scope_inode" || exit 64
     process_identity_matches "$runner_parent_pid" "$runner_parent_started" || exit 75
     [ "$#" -gt 0 ] || exit 64
+    runner_session_dir="$(dirname -- "$command_owner_file")"
+    [ "$command_scope_file" = "$runner_session_dir/command-scope" ] || exit 64
+    scope_file_is_exact "$command_scope_file" "$runner_token" \
+        "$scope_owner_pid" "$scope_owner_started" \
+        "$command_scope_dev" "$command_scope_inode" || exit 73
+    exec 5<"$command_scope_file" || exit 73
+    scope_fd_matches_file 5 "$command_scope_file" "$command_scope_inode" || exit 73
 
     runner_pid="$$"
     runner_started="$(process_start_epoch "$runner_pid")"
@@ -552,13 +822,13 @@ run_command_runner()
 }
 
 if [ "${1:-}" = "--hold" ]; then
-    [ "$#" -eq 8 ] || exit 64
-    run_holder "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+    [ "$#" -eq 11 ] || exit 64
+    run_holder "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}"
     exit 0
 fi
 
 if [ "${1:-}" = "--command-runner" ]; then
-    [ "$#" -ge 9 ] || exit 64
+    [ "$#" -ge 12 ] || exit 64
     runner_mode_token="$2"
     runner_mode_ready="$3"
     runner_mode_go="$4"
@@ -566,10 +836,14 @@ if [ "${1:-}" = "--command-runner" ]; then
     runner_mode_status="$6"
     runner_mode_parent="$7"
     runner_mode_parent_started="$8"
-    shift 8
+    runner_mode_scope_file="$9"
+    runner_mode_scope_dev="${10}"
+    runner_mode_scope_inode="${11}"
+    shift 11
     run_command_runner "$runner_mode_token" "$runner_mode_ready" "$runner_mode_go" \
         "$runner_mode_owner" "$runner_mode_status" "$runner_mode_parent" \
-        "$runner_mode_parent_started" "$@"
+        "$runner_mode_parent_started" "$runner_mode_scope_file" \
+        "$runner_mode_scope_dev" "$runner_mode_scope_inode" "$@"
     exit 0
 fi
 
@@ -664,11 +938,16 @@ command_ready_file="$session_dir/command-ready"
 command_go_file="$session_dir/command-go"
 command_owner_file="$session_dir/command-owner"
 command_status_file="$session_dir/command-status"
+command_scope_file="$session_dir/command-scope"
 lease_token="$(uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]')"
 holder_pid=""
 command_pid=""
 command_started_epoch=""
 command_pgid=""
+command_scope_dev=""
+command_scope_inode=""
+scope_owner_pid=""
+scope_owner_started=""
 
 parent_holder_lease_active()
 {
@@ -683,11 +962,24 @@ parent_command_group_active()
 
 terminate_parent_command()
 {
+    parent_command_drained=0
     if [ -n "$command_pgid" ]; then
-        terminate_group_by_id "$command_pgid" || true
+        signal_command_containment "$lease_token" TERM || true
+        parent_term_remaining="$COMMAND_TERM_GRACE_SECONDS"
+        while [ "$parent_term_remaining" -gt 0 ]; do
+            if [ -n "$command_pid" ] &&
+                ! process_identity_matches "$command_pid" "$command_started_epoch"; then
+                break
+            fi
+            command_containment_is_absent "$lease_token" && break
+            sleep 1
+            parent_term_remaining=$(( parent_term_remaining - 1 ))
+        done
+        command_containment_is_absent "$lease_token" ||
+            signal_command_containment "$lease_token" KILL || true
     elif [ -n "$command_pid" ] &&
         [ "$(process_group_id "$command_pid")" = "$command_pid" ]; then
-        terminate_group_by_id "$command_pid" || true
+        kill -TERM -- "-$command_pid" 2>/dev/null || true
     elif [ -n "$command_pid" ]; then
         kill "$command_pid" 2>/dev/null || true
     fi
@@ -696,27 +988,48 @@ terminate_parent_command()
     fi
     command_pid=""
     command_started_epoch=""
-    command_pgid=""
+    if drain_command_containment_phase "$lease_token" KILL \
+        "$COMMAND_KILL_DRAIN_SECONDS"; then
+        parent_command_drained=1
+        command_pgid=""
+    fi
+    [ "$parent_command_drained" -eq 1 ]
 }
 
 parent_cleanup()
 {
-    terminate_parent_command
+    parent_cleanup_drained=0
+    terminate_parent_command && parent_cleanup_drained=1
     if [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
         kill "$holder_pid" 2>/dev/null || true
         wait "$holder_pid" 2>/dev/null || true
     fi
-    rm -f -- "$ready_file" "$command_ready_file" "$command_go_file" \
-        "$command_owner_file" "$command_status_file"
-    rmdir -- "$session_dir" >/dev/null 2>&1 || true
+    if [ "$parent_cleanup_drained" -eq 0 ] &&
+        command_containment_is_absent "$lease_token"; then
+        parent_cleanup_drained=1
+    fi
+    if [ "$parent_cleanup_drained" -eq 1 ] &&
+        sentinel_is_exact_dead_holder_lease "$holder_pid" "$lease_token"; then
+        rm -f -- "$SENTINEL" || true
+    fi
+    if [ "$parent_cleanup_drained" -eq 1 ] &&
+        [ ! -e "$SENTINEL" ] && [ ! -L "$SENTINEL" ]; then
+        rm -f -- "$ready_file" "$command_ready_file" "$command_go_file" \
+            "$command_owner_file" "$command_status_file" "$command_scope_file"
+        rmdir -- "$session_dir" >/dev/null 2>&1 || true
+    fi
 }
 trap parent_cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 parent_started_epoch="$(process_start_epoch "$$")"
 is_uint "$parent_started_epoch" || exit 70
-"$0" --hold "$lease_token" "$lease_seconds" "$ready_file" "$$" \
-    "$parent_started_epoch" "$command_owner_file" "$session_dir" &
+scope_owner_pid="$$"
+scope_owner_started="$parent_started_epoch"
+create_command_scope || exit 73
+/bin/sh "$0" --hold "$lease_token" "$lease_seconds" "$ready_file" "$$" \
+    "$parent_started_epoch" "$command_owner_file" "$session_dir" \
+    "$command_scope_file" "$command_scope_dev" "$command_scope_inode" &
 holder_pid=$!
 for _ in 1 2 3 4 5; do
     [ -f "$ready_file" ] && break
@@ -740,8 +1053,9 @@ NEXTLEVELAPEX_DNS_CUTOVER_TOKEN="$lease_token"
 export NEXTLEVELAPEX_DNS_CUTOVER_OWNER_PID NEXTLEVELAPEX_DNS_CUTOVER_TOKEN
 
 set -m
-"$0" --command-runner "$lease_token" "$command_ready_file" "$command_go_file" \
-    "$command_owner_file" "$command_status_file" "$$" "$parent_started_epoch" "$@" &
+/bin/sh "$0" --command-runner "$lease_token" "$command_ready_file" "$command_go_file" \
+    "$command_owner_file" "$command_status_file" "$$" "$parent_started_epoch" \
+    "$command_scope_file" "$command_scope_dev" "$command_scope_inode" "$@" &
 command_pid=$!
 set +m
 command_started_epoch="$(process_start_epoch "$command_pid")"
@@ -794,12 +1108,12 @@ rm -f -- "$go_stage"
 while [ ! -e "$command_status_file" ]; do
     if ! parent_holder_lease_active; then
         printf '%s\n' "cutover lease expired or was lost; terminating command group" >&2
-        terminate_parent_command
+        terminate_parent_command || true
         exit 75
     fi
     if ! parent_command_group_active; then
         printf '%s\n' "cutover command group exited without an authenticated status" >&2
-        terminate_parent_command
+        terminate_parent_command || true
         exit 75
     fi
     sleep 1
@@ -807,7 +1121,7 @@ done
 
 load_command_status "$lease_token" || {
     printf '%s\n' "cutover command status record is not exact" >&2
-    terminate_parent_command
+    terminate_parent_command || true
     exit 75
 }
 
@@ -819,17 +1133,18 @@ command_pid=""
 command_started_epoch=""
 if [ "$command_wait_status" -ne "$recorded_command_status" ]; then
     printf '%s\n' "cutover command status disagrees with its supervised runner" >&2
-    terminate_parent_command
+    terminate_parent_command || true
     exit 75
 fi
-while parent_command_group_active; do
-    if ! parent_holder_lease_active; then
-        printf '%s\n' "cutover lease expired with command descendants still active" >&2
-        terminate_parent_command
-        exit 75
-    fi
-    sleep 1
-done
+if ! parent_holder_lease_active; then
+    printf '%s\n' "cutover lease expired with command descendants still active" >&2
+    terminate_parent_command || true
+    exit 75
+fi
+if ! terminate_recorded_command "$lease_token"; then
+    printf '%s\n' "cutover command descendants did not drain from the authenticated scope" >&2
+    exit 75
+fi
 command_status="$recorded_command_status"
 command_pgid=""
 parent_holder_lease_active || {

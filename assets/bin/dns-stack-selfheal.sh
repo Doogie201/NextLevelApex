@@ -5,6 +5,9 @@ set -o pipefail
 PATH="/opt/homebrew/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 umask 077
 
+# Match the health check's verified launchd DNS client.
+dig() { /usr/bin/dig "$@"; }
+
 LOG_DIR="$HOME/Library/Logs/NextLevelApex"
 HUMAN_LOG="$LOG_DIR/dns-selfheal-last.log"
 EVENT_LOG="$LOG_DIR/dns-selfheal-events.jsonl"
@@ -39,8 +42,8 @@ COREDNS_BIN="/opt/homebrew/bin/coredns"
 COREDNS_BIN_REAL="/opt/homebrew/Cellar/coredns/1.14.6/bin/coredns"
 COREDNS_BIN_SHA256="b7ac3ea69f86bb837d3892ec9574aae47b0766cc139042a66d0a84dde4565d7e"
 COREFILE="$HOME/Library/Application Support/NextLevelApex/coredns/Corefile"
-PRIMARY_ADDRESS="127.0.0.1"
-PRIMARY_PORT="53053"
+PRIMARY_ADDRESS="192.168.64.2"
+PRIMARY_PORT="53"
 COLIMA_BRIDGE_ADDRESS="192.168.64.2"
 DNSCRYPT_ADDRESS="127.0.0.1"
 DNSCRYPT_PORT="5053"
@@ -67,13 +70,13 @@ PF_GUARD_LABEL="com.nextlevelapex.dns-pf"
 PF_GUARD_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh"
 PF_GUARD_SCRIPT_SHA256="a21837029b729ec4c59dd22bc82175dbf2af9b5a27562071db5572064e95849f"
 PF_GUARD_PLIST="/Library/LaunchDaemons/${PF_GUARD_LABEL}.plist"
-PF_GUARD_PLIST_SHA256="c7f5f84158e83232bb01aa1b78d6d41898a2f53906ae8b4525bf389c00b4e702"
+PF_GUARD_PLIST_SHA256="ab440eccc4ca21370b8d2ab9b68ccc95fdfb8e27a35e4feea6a9469556189057"
 PF_GUARD_LOG="/Library/Logs/NextLevelApex/dns-pf.log"
 PF_ENABLE_LABEL="com.nextlevelapex.dns-pf-enable"
 PF_ENABLE_SCRIPT="/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
-PF_ENABLE_SCRIPT_SHA256="30490ece8f8946bc1a5672fc96d4a6022e5d4feca4e499eddcdb7b9a72483055"
+PF_ENABLE_SCRIPT_SHA256="bd1ddfe78cab01f70ce922af856800613897f371edabc4c5bc835d9eb5fe9187"
 PF_ENABLE_PLIST="/Library/LaunchDaemons/${PF_ENABLE_LABEL}.plist"
-PF_ENABLE_PLIST_SHA256="30302c7bc888e64dc1b9af0e7b1bba46c863e01d092e92e765d4288529a66090"
+PF_ENABLE_PLIST_SHA256="a636ca5c906ead126d470f099345fe86f7f80e2acf78aae755f2162516aa5d77"
 PF_ENABLE_LOG="/Library/Logs/NextLevelApex/dns-pf-enable.log"
 PF_ENABLE_TOKEN_FILE="/var/run/com.nextlevelapex.dns-pf.token"
 PLAINTEXT_PROBE_TARGET="1.1.1.1"
@@ -84,7 +87,7 @@ CUTOVER_GRACE_LOCK="$LOG_DIR/.dns-cutover-grace-log.lock"
 CUTOVER_OWNER_MARKER="nextlevelapex-dns-cutover"
 CUTOVER_MAX_LEASE_SECONDS=7200
 
-COLIMA_LABEL="homebrew.mxcl.colima"
+COLIMA_LABEL="sh.brew.colima"
 INSTANCE_DIR="$HOME/.colima/_lima/colima"
 VZ_PID_FILE="$INSTANCE_DIR/vz.pid"
 VZ_BACKUP_FILE="$INSTANCE_DIR/vz.pid.stale-selfheal"
@@ -109,6 +112,8 @@ SPLIT_TUNNEL_PROBE_TIMEOUT_SECONDS=5
 WORKER_MAX_SECONDS=240
 WORKER_DEADLINE_EPOCH=0
 WORKER_DEADLINE_PID=""
+mutation_refusal_detail=""
+MUTATION_ATTEMPT_COMMITTED=false
 
 mkdir -p "$LOG_DIR"
 [ ! -L "$LOCK_ROOT" ] || exit 73
@@ -289,7 +294,7 @@ load_state() {
 write_state() {
   local tmp="${STATE_FILE}.tmp.$$"
 
-  {
+  if ! {
     printf 'last_attempt=%s\nlast_result=%s\nlast_mode=%s\nfailure_count=%s\n' \
       "$last_attempt" "$last_result" "$last_mode" "$failure_count"
     printf 'stopped_attempts=%s\nstopped_window_started=%s\nstopped_mutation_last_attempt=%s\n' \
@@ -312,9 +317,10 @@ write_state() {
     printf 'pihole_path_attempts=%s\npihole_path_window_started=%s\npihole_path_mutation_last_attempt=%s\n' \
       "$pihole_path_attempts" "$pihole_path_window_started" \
       "$pihole_path_mutation_last_attempt"
-  } > "$tmp"
-  mv "$tmp" "$STATE_FILE"
-  chmod 600 "$STATE_FILE"
+  } > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$STATE_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 load_mode_budget() {
@@ -538,6 +544,24 @@ normalize_upstreams() {
     paste -sd',' -
 }
 
+initialize_selfheal_deadline() {
+  local now_epoch inherited_deadline max_deadline
+
+  now_epoch="$(date +%s)" || return 70
+  [[ "$now_epoch" =~ ^[0-9]+$ ]] || return 70
+  inherited_deadline="${NLX_DNS_SELFHEAL_DEADLINE_EPOCH:-}"
+  max_deadline=$(( now_epoch + WORKER_MAX_SECONDS ))
+  if [ -n "$inherited_deadline" ]; then
+    [[ "$inherited_deadline" =~ ^[0-9]+$ ]] || return 70
+    [ "$inherited_deadline" -gt "$now_epoch" ] || return 124
+    [ "$inherited_deadline" -le "$max_deadline" ] || return 70
+    WORKER_DEADLINE_EPOCH="$inherited_deadline"
+    return 0
+  fi
+  WORKER_DEADLINE_EPOCH="$max_deadline"
+  export NLX_DNS_SELFHEAL_DEADLINE_EPOCH="$WORKER_DEADLINE_EPOCH"
+}
+
 worker_deadline_remaining() {
   local now remaining
 
@@ -638,31 +662,43 @@ brew_colima_bounded() {
   run_bounded "$EXTERNAL_COMMAND_TIMEOUT_SECONDS" brew services "$@" colima
 }
 
+dns_probe_timeout() {
+  # Two silent local stages can consume two seconds before encrypted fallback.
+  # Match the five-second outage proof only at the canonical root front door.
+  if [ "$1" = "$FRONTDOOR_ADDRESS" ] && [ "$2" = "$FRONTDOOR_PORT" ]; then
+    printf '5\n'
+  else
+    printf '2\n'
+  fi
+}
+
 dns_a_answer() {
   local server="$1"
   local port="$2"
   local transport="$3"
-  local output
+  local output query_timeout
   local -a transport_args
 
   transport_args=()
   [ "$transport" = "tcp" ] && transport_args=(+tcp)
-  output="$(dig "${transport_args[@]}" +time=2 +tries=1 +short @"$server" -p "$port" example.com A 2>/dev/null || true)"
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
+  output="$(dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +short @"$server" -p "$port" example.com A 2>/dev/null || true)"
   printf '%s\n' "$output" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 }
 
 dns_uncached_probe() {
   local server="$1"
   local port="$2"
-  local transport probe_name output
+  local transport probe_name output query_timeout
   local -a transport_args
 
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
   for transport in udp tcp; do
     transport_args=()
     [ "$transport" = "tcp" ] && transport_args=(+tcp)
     probe_name="nlx-$$-$(date +%s)-${transport}.example.com"
     output="$(
-      dig "${transport_args[@]}" +time=2 +tries=1 +noall +comments \
+      dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +noall +comments \
         @"$server" -p "$port" "$probe_name" A 2>/dev/null
     )" || return 1
     printf '%s\n' "$output" |
@@ -1051,7 +1087,7 @@ test_coredns_config() {
   expected=".:15053 {
 bind 127.0.0.1
 errors
-forward . 127.0.0.1:53053 127.0.0.1:5053 {
+forward . 192.168.64.2:53 127.0.0.1:5053 {
 policy sequential
 max_fails 0
 max_connect_attempts 2
@@ -1140,10 +1176,11 @@ test_ai_endpoint_via_dns() {
   local port="$2"
   local host="$3"
   local endpoint_path="$4"
-  local api_ip http_status
+  local api_ip http_status query_timeout
 
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
   api_ip="$(
-    dig +time=2 +tries=1 +short @"$server" -p "$port" \
+    dig +time="$query_timeout" +tries=1 +short @"$server" -p "$port" \
       "$host" A 2>/dev/null |
       awk '
         function public_ipv4(value, octets, count) {
@@ -1196,14 +1233,15 @@ test_direct_frontdoor_internet_reachability() {
 dns_status_is_servfail() {
   local server="$1"
   local port="$2"
-  local transport output
+  local transport output query_timeout
   local -a transport_args
 
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
   for transport in udp tcp; do
     transport_args=()
     [ "$transport" = "tcp" ] && transport_args=(+tcp)
     output="$(
-      dig "${transport_args[@]}" +time=2 +tries=1 +noall +comments \
+      dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +noall +comments \
         @"$server" -p "$port" dnssec-failed.org A 2>/dev/null
     )" || return 1
     printf '%s\n' "$output" | grep -Eq 'status: SERVFAIL,' || return 1
@@ -1215,11 +1253,13 @@ dns_query_evidence() {
   local port="$2"
   local transport="$3"
   local name="$4"
+  local query_timeout
   local -a transport_args
 
   transport_args=()
   [ "$transport" = "tcp" ] && transport_args=(+tcp)
-  dig "${transport_args[@]}" +time=2 +tries=1 +noall +answer +comments \
+  query_timeout="$(dns_probe_timeout "$server" "$port")"
+  dig "${transport_args[@]}" +time="$query_timeout" +tries=1 +noall +answer +comments \
     @"$server" -p "$port" "$name" A 2>/dev/null
 }
 
@@ -1401,7 +1441,6 @@ restore_resolver_snapshot() {
     return 1
   }
   dscacheutil -flushcache >/dev/null 2>&1 || true
-  killall -HUP mDNSResponder >/dev/null 2>&1 || true
   detect_active_network_service || return 1
   [ "$ACTIVE_NETWORK_SERVICE" = "$service" ] &&
     [ "$ACTIVE_SERVICE_RESOLVERS" = "$snapshot" ]
@@ -1469,7 +1508,6 @@ repair_resolver_drift_for_active_physical_service() {
     return 1
   }
   dscacheutil -flushcache >/dev/null 2>&1 || true
-  killall -HUP mDNSResponder >/dev/null 2>&1 || true
 
   for _ in {1..4}; do
     if detect_active_network_service &&
@@ -1596,7 +1634,7 @@ test_pf_guard() {
     plist_has_label "$PF_GUARD_PLIST" "$PF_GUARD_LABEL" &&
     plist_arg_equals "$PF_GUARD_PLIST" "0" "$PF_GUARD_SCRIPT" &&
     plist_arg_absent "$PF_GUARD_PLIST" "1" &&
-    [ "$(plutil -extract StartInterval raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "10" ] &&
+    [ "$(plutil -extract StartInterval raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "300" ] &&
     [ "$(plutil -extract RunAtLoad raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "true" ] &&
     [ "$(plutil -extract ProcessType raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "Background" ] &&
     [ "$(plutil -extract StandardOutPath raw -o - "$PF_GUARD_PLIST" 2>/dev/null || true)" = "$PF_GUARD_LOG" ] &&
@@ -1604,7 +1642,7 @@ test_pf_guard() {
     [ "$loaded_path" = "$PF_GUARD_PLIST" ] &&
     [ "$loaded_program" = "$PF_GUARD_SCRIPT" ] &&
     [ "$loaded_arguments" = "$PF_GUARD_SCRIPT" ] &&
-    [ "$loaded_interval" = "10" ] &&
+    [ "$loaded_interval" = "300" ] &&
     [ "$loaded_stdout" = "$PF_GUARD_LOG" ] &&
     [ "$loaded_stderr" = "$PF_GUARD_LOG" ] &&
     { printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*state = running$' ||
@@ -1660,7 +1698,7 @@ test_pf_enable_owner() {
     plist_has_label "$PF_ENABLE_PLIST" "$PF_ENABLE_LABEL" &&
     plist_arg_equals "$PF_ENABLE_PLIST" "0" "$PF_ENABLE_SCRIPT" &&
     plist_arg_absent "$PF_ENABLE_PLIST" "1" &&
-    [ "$(plutil -extract StartInterval raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "10" ] &&
+    [ "$(plutil -extract StartInterval raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "300" ] &&
     [ "$(plutil -extract RunAtLoad raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "true" ] &&
     [ "$(plutil -extract ProcessType raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "Background" ] &&
     [ "$(plutil -extract StandardOutPath raw -o - "$PF_ENABLE_PLIST" 2>/dev/null || true)" = "$PF_ENABLE_LOG" ] &&
@@ -1668,7 +1706,7 @@ test_pf_enable_owner() {
     [ "$loaded_path" = "$PF_ENABLE_PLIST" ] &&
     [ "$loaded_program" = "$PF_ENABLE_SCRIPT" ] &&
     [ "$loaded_arguments" = "$PF_ENABLE_SCRIPT" ] &&
-    [ "$loaded_interval" = "10" ] &&
+    [ "$loaded_interval" = "300" ] &&
     [ "$loaded_stdout" = "$PF_ENABLE_LOG" ] &&
     [ "$loaded_stderr" = "$PF_ENABLE_LOG" ] &&
     { printf '%s\n' "$launch_state" | grep -Eq '^[[:space:]]*state = running$' ||
@@ -2001,9 +2039,9 @@ WEBPASSWORD_FILE=pihole_admin_password"
   expected_mounts="bind|${PIHOLE_PASSWORD_FILE}|/run/secrets/pihole_admin_password|false
 volume|pihole_data|/etc/pihole|true
 volume|pihole_dnsmasq_data|/etc/dnsmasq.d|true"
-  expected_port_bindings="53/tcp|${PRIMARY_ADDRESS}|${PRIMARY_PORT}
+  expected_port_bindings="53/tcp|127.0.0.1|53053
 53/tcp|${COLIMA_BRIDGE_ADDRESS}|53
-53/udp|${PRIMARY_ADDRESS}|${PRIMARY_PORT}
+53/udp|127.0.0.1|53053
 53/udp|${COLIMA_BRIDGE_ADDRESS}|53
 80/tcp|${COLIMA_BRIDGE_ADDRESS}|8080"
 
@@ -2124,7 +2162,6 @@ mode_budget_available() {
   local now_epoch="$2"
 
   refresh_mode_budget "$mode" "$now_epoch" || return 1
-  save_mode_budget "$mode" || return 1
   if [ "$mode_attempts" -ge "$mode_attempt_limit" ]; then
     mutation_refusal_detail="${mode} attempt limit ${mode_attempt_limit} reached within ${mode_window_seconds}s"
     return 1
@@ -2137,15 +2174,19 @@ mode_budget_available() {
   fi
 }
 
-authorize_mutation_attempt() {
+mutation_preflight() {
   local mode="$1"
   local now_epoch
 
+  if ! worker_deadline_ok; then
+    mutation_refusal_detail="absolute self-heal deadline expired before ${mode} preflight"
+    return 1
+  fi
   if ! test_dnscrypt_identity || ! test_dnscrypt_runtime ||
      ! test_direct_encrypted_internet_reachability ||
      ! test_coredns_identity || ! test_coredns_runtime ||
      ! prove_encrypted_recovery_plane_now; then
-    mutation_refusal_detail="user privacy front or independent root recovery proof failed before ${mode} authorization"
+    mutation_refusal_detail="user privacy front or independent root recovery proof failed before ${mode} preflight"
     return 1
   fi
   refuse_mutation_during_cutover || {
@@ -2155,6 +2196,38 @@ authorize_mutation_attempt() {
   load_state
   now_epoch="$(date +%s)"
   mode_budget_available "$mode" "$now_epoch" || return 1
+}
+
+commit_mutation_attempt() {
+  local mode="$1"
+  local now_epoch
+
+  if $MUTATION_ATTEMPT_COMMITTED; then
+    mutation_refusal_detail="${mode} mutation attempt was already committed in this worker"
+    return 70
+  fi
+  if ! worker_deadline_ok; then
+    mutation_refusal_detail="absolute self-heal deadline expired immediately before ${mode} mutation"
+    return 1
+  fi
+  load_state
+  now_epoch="$(date +%s)"
+  mode_budget_available "$mode" "$now_epoch" || return 1
+  if ! test_dnscrypt_identity || ! test_dnscrypt_runtime ||
+     ! test_direct_encrypted_internet_reachability ||
+     ! test_coredns_identity || ! test_coredns_runtime ||
+     ! prove_encrypted_recovery_plane_now; then
+    mutation_refusal_detail="user privacy front or independent root recovery proof changed immediately before ${mode} mutation"
+    return 1
+  fi
+  if ! worker_deadline_ok; then
+    mutation_refusal_detail="absolute self-heal deadline expired during final ${mode} recovery proof"
+    return 1
+  fi
+  refuse_mutation_during_cutover || {
+    mutation_refusal_detail="live canonical cutover lease excludes ${mode} mutation"
+    return 1
+  }
   if [ "$mode_window_started" -eq 0 ]; then
     mode_window_started="$now_epoch"
   fi
@@ -2164,48 +2237,76 @@ authorize_mutation_attempt() {
   last_attempt="$now_epoch"
   last_result="in_progress"
   last_mode="$mode"
-  write_state
-  refuse_mutation_during_cutover || {
-    mutation_refusal_detail="live canonical cutover lease appeared after ${mode} authorization"
+  write_state || {
+    mutation_refusal_detail="failed to persist ${mode} mutation authorization"
     return 1
   }
-  if ! test_dnscrypt_identity || ! test_dnscrypt_runtime ||
-     ! test_direct_encrypted_internet_reachability ||
-     ! test_coredns_identity || ! test_coredns_runtime ||
-     ! prove_encrypted_recovery_plane_now; then
-    mutation_refusal_detail="user privacy front or independent root recovery proof changed after ${mode} authorization"
-    return 1
+  MUTATION_ATTEMPT_COMMITTED=true
+}
+
+run_repair_mutation() {
+  local mode="$1"
+  local action="$2"
+  shift 2
+
+  log_human "ACTION_PENDING=${action}"
+  if ! $MUTATION_ATTEMPT_COMMITTED; then
+    commit_mutation_attempt "$mode" || return $?
+  else
+    if ! worker_deadline_ok; then
+      mutation_refusal_detail="absolute self-heal deadline expired before follow-up ${mode} mutation"
+      return 124
+    fi
+    if ! test_dnscrypt_identity || ! test_dnscrypt_runtime ||
+       ! test_direct_encrypted_internet_reachability ||
+       ! test_coredns_identity || ! test_coredns_runtime ||
+       ! prove_encrypted_recovery_plane_now; then
+      mutation_refusal_detail="user privacy front or independent root recovery proof changed immediately before follow-up ${mode} mutation"
+      return 1
+    fi
+    if ! worker_deadline_ok; then
+      mutation_refusal_detail="absolute self-heal deadline expired during follow-up ${mode} recovery proof"
+      return 124
+    fi
+    refuse_mutation_during_cutover || {
+      mutation_refusal_detail="live canonical cutover lease excludes follow-up ${mode} mutation"
+      return 75
+    }
   fi
+  log_human "ACTION=${action}"
+  "$@" >> "$HUMAN_LOG" 2>&1
 }
 
 start_existing_profile() {
+  local mode="$1"
   local uid
 
   uid="$(id -u)"
-  refuse_mutation_during_cutover || return $?
   if launchctl print "gui/${uid}/${COLIMA_LABEL}" >/dev/null 2>&1; then
-    log_human "ACTION=kickstart registered Colima LaunchAgent"
-    launchctl kickstart -k "gui/${uid}/${COLIMA_LABEL}" >> "$HUMAN_LOG" 2>&1
-    return $?
+    run_repair_mutation "$mode" "kickstart registered Colima LaunchAgent" \
+      launchctl kickstart -k "gui/${uid}/${COLIMA_LABEL}"
+    return
   fi
   if command -v brew >/dev/null 2>&1; then
-    refuse_mutation_during_cutover || return $?
-    log_human "ACTION=install and start persistent Colima Homebrew service"
-    brew_colima_bounded start >> "$HUMAN_LOG" 2>&1
-    return $?
+    run_repair_mutation "$mode" "install and start persistent Colima Homebrew service" \
+      brew_colima_bounded start
+    return
   fi
-  refuse_mutation_during_cutover || return $?
-  log_human "ACTION=start existing Colima profile without changing DNS"
-  (cd "$HOME" && colima_bounded start) >> "$HUMAN_LOG" 2>&1
+  cd "$HOME" || return 1
+  run_repair_mutation "$mode" "start existing Colima profile without changing DNS" \
+    colima_bounded start
 }
 
 restart_running_profile() {
-  local stopped=false
+  local mode="$1"
+  local stopped=false stop_rc
 
   if command -v brew >/dev/null 2>&1; then
-    refuse_mutation_during_cutover || return $?
-    log_human "ACTION=unload Colima service before graceful VM restart after encrypted recovery-plane preflight"
-    brew_colima_bounded stop >> "$HUMAN_LOG" 2>&1 || true
+    run_repair_mutation "$mode" \
+      "unload Colima service before graceful VM restart after encrypted recovery-plane preflight" \
+      brew_colima_bounded stop
+    stop_rc=$?
+    $MUTATION_ATTEMPT_COMMITTED || return "$stop_rc"
   fi
   for _ in {1..10}; do
     if colima_bounded list --json 2>/dev/null | grep -Fq '"status":"Stopped"'; then
@@ -2215,17 +2316,17 @@ restart_running_profile() {
     bounded_sleep 2 || return 124
   done
   if ! $stopped; then
-    refuse_mutation_during_cutover || return $?
-    log_human "ACTION=gracefully stop running profile whose Docker endpoint is unavailable"
-    colima_bounded stop >> "$HUMAN_LOG" 2>&1 || return $?
+    run_repair_mutation "$mode" \
+      "gracefully stop running profile whose Docker endpoint is unavailable" \
+      colima_bounded stop || return $?
   fi
   colima_bounded list --json 2>/dev/null | grep -Fq '"status":"Stopped"' || return 1
-  refuse_mutation_during_cutover || return $?
-  start_existing_profile
+  start_existing_profile "$mode"
 }
 
 repair_orphaned_vz() {
-  local stale_pid stale_command process_name
+  local mode="$1"
+  local stale_pid stale_command process_name stop_rc
 
   log_human "EXACT_FAILURE_SIGNATURE=confirmed"
   if [ ! -f "$VZ_PID_FILE" ] || [ -L "$VZ_PID_FILE" ]; then
@@ -2253,8 +2354,10 @@ repair_orphaned_vz() {
     return 77
   fi
 
-  refuse_mutation_during_cutover || return $?
-  capture_command "stop_colima_daemon" colima_bounded daemon stop default
+  run_repair_mutation "$mode" "stop Colima daemon for proven orphaned-vz repair" \
+    colima_bounded daemon stop default
+  stop_rc=$?
+  $MUTATION_ATTEMPT_COMMITTED || return "$stop_rc"
   colima_bounded daemon status default >/dev/null 2>&1 && return 1
   for process_name in limactl lima-hostagent lima-driver-vz; do
     pgrep -x "$process_name" >/dev/null 2>&1 && return 77
@@ -2267,11 +2370,10 @@ repair_orphaned_vz() {
   if [ -f "$VZ_BACKUP_FILE" ]; then
     log_human "REPLACING_BOUNDED_BACKUP=$VZ_BACKUP_FILE old_sha256=$(shasum -a 256 "$VZ_BACKUP_FILE" | awk '{print $1}')"
   fi
-  refuse_mutation_during_cutover || return $?
-  log_human "ACTION=move proven-stale vz.pid to bounded reversible backup"
-  mv -f "$VZ_PID_FILE" "$VZ_BACKUP_FILE"
+  run_repair_mutation "$mode" "move proven-stale vz.pid to bounded reversible backup" \
+    mv -f "$VZ_PID_FILE" "$VZ_BACKUP_FILE" || return $?
   log_human "BACKUP=$VZ_BACKUP_FILE sha256=$(shasum -a 256 "$VZ_BACKUP_FILE" | awk '{print $1}')"
-  start_existing_profile
+  start_existing_profile "$mode"
 }
 
 prepare_pihole_mutation_target() {
@@ -2428,19 +2530,21 @@ worker_deadline_exceeded() {
   last_result="failed"
   failure_count=$(( failure_count + 1 ))
   write_state
-  log_human "WORKER_RESULT=failed DETAIL=total worker deadline ${WORKER_MAX_SECONDS}s exceeded"
+  log_human "WORKER_RESULT=failed DETAIL=total self-heal deadline ${WORKER_MAX_SECONDS}s exceeded"
   emit_event "selfheal_worker_result" "failed" \
-    "total worker deadline ${WORKER_MAX_SECONDS}s exceeded"
+    "total self-heal deadline ${WORKER_MAX_SECONDS}s exceeded"
+  printf 'SELFHEAL_RESULT=failed\n'
   exit 124
 }
 
 arm_worker_deadline() {
   local worker_pid="$$"
+  local remaining
 
-  WORKER_DEADLINE_EPOCH=$(( $(date +%s) + WORKER_MAX_SECONDS ))
+  remaining="$(worker_deadline_remaining)" || return 124
   (
     trap - EXIT HUP INT TERM
-    /bin/sleep "$WORKER_MAX_SECONDS"
+    /bin/sleep "$remaining"
     kill -TERM "$worker_pid" 2>/dev/null || true
   ) &
   WORKER_DEADLINE_PID=$!
@@ -2479,6 +2583,7 @@ worker_result_and_exit() {
   write_state
   log_human "WORKER_RESULT=${result} DETAIL=${detail}"
   emit_event "selfheal_worker_result" "$result" "$detail"
+  printf 'SELFHEAL_RESULT=%s\n' "$result"
   exit "$code"
 }
 
@@ -2551,15 +2656,15 @@ run_worker() {
   local current_mode latest_mode action_rc worker_started
   local pihole_mutation_id=""
 
+  repair_mode="$requested_mode"
   worker_started="$(process_start_epoch "$$")"
   [[ "$worker_started" =~ ^[0-9]+$ ]] || exit 70
   write_owner_metadata "$WORKER_LOCK_OWNER_FILE" "$worker_started" || exit 73
   trap worker_release_owner EXIT
   trap worker_deadline_exceeded TERM
-  arm_worker_deadline
+  arm_worker_deadline || worker_deadline_exceeded
 
-  repair_mode="$requested_mode"
-  log_human "ASYNC_WORKER_START mode=${repair_mode} pid=$$"
+  log_human "WORKER_START mode=${repair_mode} pid=$$ deadline_epoch=${WORKER_DEADLINE_EPOCH}"
   if ! refuse_mutation_during_cutover; then
     worker_result_and_exit "cutover_deferred" \
       "live canonical cutover lease appeared before worker preflight; no mutation was attempted" 0
@@ -2586,44 +2691,76 @@ run_worker() {
 
   case "$repair_mode" in
     stopped)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; stopped-profile start was not attempted and encrypted fallback remains active" 0
       fi
-      start_existing_profile
+      latest_mode="$(classify_repair_mode || true)"
+      if [ "$latest_mode" != "$repair_mode" ]; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "Colima state changed from ${repair_mode} to ${latest_mode} during target preparation; stopped-profile start was not attempted and no attempt was consumed" 0
+      fi
+      start_existing_profile "$repair_mode"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; stopped-profile start was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     running_no_docker)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; Colima restart was not attempted and encrypted fallback remains active" 0
       fi
-      restart_running_profile
+      latest_mode="$(classify_repair_mode || true)"
+      if [ "$latest_mode" != "$repair_mode" ]; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "Colima state changed from ${repair_mode} to ${latest_mode} during target preparation; restart was not attempted and no attempt was consumed" 0
+      fi
+      restart_running_profile "$repair_mode"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; Colima restart was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     orphaned_vz)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; orphaned-vz repair was not attempted and encrypted fallback remains active" 0
       fi
-      repair_orphaned_vz
+      latest_mode="$(classify_repair_mode || true)"
+      if [ "$latest_mode" != "$repair_mode" ]; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "Colima state changed from ${repair_mode} to ${latest_mode} during target preparation; orphaned-vz repair was not attempted and no attempt was consumed" 0
+      fi
+      repair_orphaned_vz "$repair_mode"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; orphaned-vz repair was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     missing_persistence)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; persistence repair was not attempted and encrypted fallback remains active" 0
       fi
-      refuse_mutation_during_cutover || {
-        worker_result_and_exit "cutover_deferred" \
-          "live canonical cutover lease appeared immediately before persistence repair; no mutation was attempted" 0
-      }
-      log_human "ACTION=register persistent Colima Homebrew service"
-      brew_colima_bounded start >> "$HUMAN_LOG" 2>&1
+      latest_mode="$(classify_repair_mode || true)"
+      if [ "$latest_mode" != "$repair_mode" ]; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "Colima state changed from ${repair_mode} to ${latest_mode} during target preparation; persistence repair was not attempted and no attempt was consumed" 0
+      fi
+      run_repair_mutation "$repair_mode" \
+        "register persistent Colima Homebrew service" brew_colima_bounded start
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; persistence repair was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     pihole_stopped)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; Pi-hole start was not attempted and encrypted fallback remains active" 0
       fi
@@ -2631,16 +2768,16 @@ run_worker() {
         worker_result_and_exit "fallback_safe_repair_failed" \
           "Pi-hole identity, stopped state, or immutable specification changed before start; no container mutation was attempted and encrypted fallback remains active" 0
       fi
-      refuse_mutation_during_cutover || {
-        worker_result_and_exit "cutover_deferred" \
-          "live canonical cutover lease appeared immediately before Pi-hole start; no mutation was attempted" 0
-      }
-      log_human "ACTION=start existing stopped Pi-hole container"
-      docker_colima start "$pihole_mutation_id" >> "$HUMAN_LOG" 2>&1
+      run_repair_mutation "$repair_mode" "start existing stopped Pi-hole container" \
+        docker_colima start "$pihole_mutation_id"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; Pi-hole start was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     pihole_unhealthy)
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; unhealthy Pi-hole restart was not attempted and encrypted fallback remains active" 0
       fi
@@ -2648,13 +2785,13 @@ run_worker() {
         worker_result_and_exit "fallback_safe_repair_failed" \
           "Pi-hole identity, unhealthy state, or immutable specification changed before restart; no container mutation was attempted and encrypted fallback remains active" 0
       fi
-      refuse_mutation_during_cutover || {
-        worker_result_and_exit "cutover_deferred" \
-          "live canonical cutover lease appeared immediately before unhealthy Pi-hole restart; no mutation was attempted" 0
-      }
-      log_human "ACTION=restart existing unhealthy Pi-hole container"
-      docker_colima restart "$pihole_mutation_id" >> "$HUMAN_LOG" 2>&1
+      run_repair_mutation "$repair_mode" "restart existing unhealthy Pi-hole container" \
+        docker_colima restart "$pihole_mutation_id"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; unhealthy Pi-hole restart was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     pihole_path_unhealthy)
       latest_mode="$(classify_repair_mode || true)"
@@ -2662,7 +2799,7 @@ run_worker() {
         worker_result_and_exit "fallback_safe_repair_failed" \
           "Pi-hole path or filtering failure changed before authorization; no container mutation was attempted and encrypted fallback remains active" 0
       fi
-      if ! authorize_mutation_attempt "$repair_mode"; then
+      if ! mutation_preflight "$repair_mode"; then
         worker_result_and_exit "fallback_safe_repair_failed" \
           "${mutation_refusal_detail}; Pi-hole path restart was not attempted and encrypted fallback remains active" 0
       fi
@@ -2670,20 +2807,21 @@ run_worker() {
         worker_result_and_exit "fallback_safe_repair_failed" \
           "Pi-hole path or filtering failure, immutable specification, or exact container identity changed immediately before bounded restart; no container mutation was attempted and encrypted fallback remains active" 0
       fi
-      refuse_mutation_during_cutover || {
-        worker_result_and_exit "cutover_deferred" \
-          "live canonical cutover lease appeared immediately before Pi-hole path restart; no mutation was attempted" 0
-      }
-      log_human "ACTION=bounded restart of exact running Pi-hole container after UDP/TCP, persisted-upstream, system-correlation, or deterministic-filtering failure"
-      docker_colima restart "$pihole_mutation_id" >> "$HUMAN_LOG" 2>&1
+      run_repair_mutation "$repair_mode" \
+        "bounded restart of exact running Pi-hole container after UDP/TCP, persisted-upstream, system-correlation, or deterministic-filtering failure" \
+        docker_colima restart "$pihole_mutation_id"
       action_rc=$?
+      if ! $MUTATION_ATTEMPT_COMMITTED; then
+        worker_result_and_exit "fallback_safe_repair_failed" \
+          "${mutation_refusal_detail}; Pi-hole path restart was not attempted and encrypted fallback remains active" 0
+      fi
       ;;
     *)
       worker_result_and_exit "fallback_safe_repair_failed" \
         "Colima state is not safely repairable; encrypted fallback remains active" 0
       ;;
   esac
-  log_human "ASYNC_ACTION_EXIT_CODE=${action_rc}"
+  log_human "ACTION_EXIT_CODE=${action_rc}"
   if [ "$action_rc" -eq 0 ] && verify_recovery; then
     worker_result_and_exit "recovered" \
       "existing Colima profile and Pi-hole primary recovered; encrypted recovery plane passed the immediate final proof" 0
@@ -2814,6 +2952,20 @@ test_cutover_lease() {
     printf '%s' "$owner_command" | grep -Fq "$lease_token"
 }
 
+initialize_selfheal_deadline
+selfheal_deadline_status=$?
+if [ "$selfheal_deadline_status" -ne 0 ]; then
+  if [ "$selfheal_deadline_status" -eq 124 ]; then
+    deadline_detail="inherited absolute self-heal deadline already expired; refusing repair mutation"
+  else
+    deadline_detail="invalid inherited self-heal deadline; refusing an unbounded repair run"
+  fi
+  emit_event "selfheal_result" "failed" \
+    "$deadline_detail"
+  printf 'SELFHEAL_RESULT=failed\n'
+  exit "$selfheal_deadline_status"
+fi
+
 if [ -e "$CUTOVER_SENTINEL" ] && test_cutover_lease; then
   log_cutover_grace_once
   exit 0
@@ -2833,7 +2985,7 @@ if [ "${1:-}" = "--worker" ]; then
     worker_lock_status=$?
     if [ "$worker_lock_status" -eq 75 ]; then
       emit_event "selfheal_worker_skipped" "concurrent" \
-        "another asynchronous Colima repair worker owns the kernel lock"
+        "another Colima repair worker owns the kernel lock"
     fi
     exit "$worker_lock_status"
   fi
@@ -2863,18 +3015,19 @@ load_state
 
 if worker_is_active; then
   if ! prove_encrypted_recovery_plane_now; then
-    repair_mode="privacy_front"
-    result_and_exit "failed" \
-      "an asynchronous repair worker is active, but the encrypted recovery plane is no longer proven" 1
+    emit_event "selfheal_result" "failed" \
+      "a repair worker is active, but the encrypted recovery plane is no longer proven; state ownership remains with that worker"
+    printf 'SELFHEAL_RESULT=failed\n'
+    exit 1
   fi
-  emit_event "selfheal_result" "encrypted_fallback_repairing" "asynchronous Colima repair worker is already active"
+  emit_event "selfheal_result" "encrypted_fallback_repairing" "Colima repair worker is already active"
   printf 'SELFHEAL_RESULT=encrypted_fallback_repairing\n'
   exit 0
 fi
 
 : > "$HUMAN_LOG"
 log_human "DNS SELF-HEAL START"
-log_human "policy=keep-resolver-127.0.0.2 root-frontdoor encrypted-fallback-first asynchronous-colima no-delete no-recreate"
+log_human "policy=keep-resolver-127.0.0.2 root-frontdoor encrypted-fallback-first synchronous-colima no-delete no-recreate"
 capture_command "system" sw_vers
 capture_command "uptime" uptime
 capture_command "active_default_route" route -n get default
@@ -2919,24 +3072,6 @@ if [ "$repair_mode" = "not_applicable" ]; then
     "Colima state is not safely repairable automatically; encrypted fallback remains active" 0
 fi
 
-now_epoch="$(date +%s)"
-mutation_refusal_detail=""
-if ! mode_budget_available "$repair_mode" "$now_epoch"; then
-  save_mode_budget "$repair_mode" || exit 70
-  write_state
-  if ! prove_encrypted_recovery_plane_now; then
-    repair_mode="privacy_front"
-    result_and_exit "failed" \
-      "repair budget is deferred, but the encrypted recovery plane is no longer proven" 1
-  fi
-  emit_event "selfheal_observation" "encrypted_fallback_budget_deferred" \
-    "${mutation_refusal_detail}; encrypted fallback remains active"
-  printf 'SELFHEAL_RESULT=encrypted_fallback_budget_deferred\n'
-  exit 0
-fi
-save_mode_budget "$repair_mode" || exit 70
-write_state
-
 capture_command "colima_status_before" colima_bounded status --json
 capture_command "colima_list_before" colima_bounded list --json
 capture_command "lima_list_before" limactl_bounded list --json
@@ -2948,19 +3083,5 @@ if ! refuse_mutation_during_cutover; then
   printf 'SELFHEAL_RESULT=cutover_deferred\n'
   exit 0
 fi
-nohup "$0" --worker "$repair_mode" </dev/null >> "$HUMAN_LOG" 2>&1 &
-worker_pid=$!
-if [[ "$worker_pid" =~ ^[0-9]+$ ]] && kill -0 "$worker_pid" 2>/dev/null; then
-  if ! prove_encrypted_recovery_plane_now; then
-    repair_mode="privacy_front"
-    result_and_exit "failed" \
-      "asynchronous repair started, but the encrypted recovery plane failed its immediate final proof" 1
-  fi
-  emit_event "selfheal_started" "encrypted_fallback_repairing" \
-    "safe encrypted fallback proven; asynchronous ${repair_mode} repair worker pid ${worker_pid} started"
-  printf 'SELFHEAL_RESULT=encrypted_fallback_repairing\n'
-  exit 0
-fi
-
-result_and_exit "fallback_safe_repair_failed" \
-  "asynchronous ${repair_mode} repair worker did not start; encrypted fallback remains active" 0
+"$0" --worker "$repair_mode"
+exit $?

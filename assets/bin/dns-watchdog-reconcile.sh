@@ -43,6 +43,7 @@ readonly SOURCE_SELFHEAL="$SCRIPT_DIR/dns-stack-selfheal.sh"
 readonly SOURCE_LEASE="$SCRIPT_DIR/nextlevelapex-dns-cutover-lease.sh"
 readonly SOURCE_SUPERVISOR="$SCRIPT_DIR/nextlevelapex-dns-process-supervisor.sh"
 readonly SOURCE_PLIST="$ASSETS_DIR/launch_agents/com.nextlevelapex.dns-health.plist.j2"
+readonly SOURCE_SELFHEAL_PLIST="$ASSETS_DIR/launch_agents/com.nextlevelapex.dns-selfheal.plist.j2"
 readonly SOURCE_FRONTDOOR_CONFIG="$ASSETS_DIR/coredns/Corefile-frontdoor"
 readonly SOURCE_FRONTDOOR_PLIST="$ASSETS_DIR/launch_daemons/com.nextlevelapex.coredns-frontdoor.plist"
 readonly SOURCE_ALIAS_PLIST="$ASSETS_DIR/launch_daemons/com.nextlevelapex.lo0-alias.plist"
@@ -58,7 +59,9 @@ readonly INSTALLED_SELFHEAL="$INSTALL_BIN/dns-stack-selfheal.sh"
 readonly INSTALLED_LEASE="$INSTALL_BIN/nextlevelapex-dns-cutover-lease.sh"
 readonly INSTALLED_SUPERVISOR="$INSTALL_BIN/nextlevelapex-dns-process-supervisor.sh"
 readonly INSTALLED_PLIST="$HOME/Library/LaunchAgents/com.nextlevelapex.dns-health.plist"
+readonly INSTALLED_SELFHEAL_PLIST="$HOME/Library/LaunchAgents/com.nextlevelapex.dns-selfheal.plist"
 readonly HEALTH_LOG="$HOME/Library/Logs/NextLevelApex/dns-health.launchd.log"
+readonly SELFHEAL_LOG="$HOME/Library/Logs/NextLevelApex/dns-selfheal.launchd.log"
 readonly CUTOVER_SENTINEL="$INSTALL_ROOT/.dns-cutover-in-progress"
 readonly CUTOVER_OWNER_MARKER="nextlevelapex-dns-cutover"
 readonly CUTOVER_MAX_LEASE_SECONDS=7200
@@ -78,15 +81,47 @@ TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nlx-dns-watchdog.XXXXXX")" ||
     fail "could not create a private staging directory"
 readonly TEMP_DIR
 readonly RENDERED_PLIST="$TEMP_DIR/com.nextlevelapex.dns-health.plist"
+readonly RENDERED_SELFHEAL_PLIST="$TEMP_DIR/com.nextlevelapex.dns-selfheal.plist"
+INSTALL_TRANSACTION_ACTIVE=false
+INSTALL_ROLLBACK_FAILED=false
+HEALTH_STAGE=""
+SELFHEAL_STAGE=""
+LEASE_STAGE=""
+SUPERVISOR_STAGE=""
+PLIST_STAGE=""
+SELFHEAL_PLIST_STAGE=""
 
 cleanup()
 {
+    cleanup_status=$?
+    trap - EXIT HUP INT TERM
+    if [ "$INSTALL_TRANSACTION_ACTIVE" = "true" ]; then
+        if ! rollback_install_transaction; then
+            INSTALL_ROLLBACK_FAILED=true
+            printf '%s\n' \
+                "dns-watchdog-reconcile: CRITICAL: install failed and the prior installed set could not be fully restored" >&2
+        else
+            printf '%s\n' \
+                "dns-watchdog-reconcile: install failed; prior installed set restored" >&2
+        fi
+    fi
+    for cleanup_stage in "$HEALTH_STAGE" "$SELFHEAL_STAGE" "$LEASE_STAGE" \
+        "$SUPERVISOR_STAGE" "$PLIST_STAGE" "$SELFHEAL_PLIST_STAGE"; do
+        [ -n "$cleanup_stage" ] && rm -f -- "$cleanup_stage"
+    done
     rm -rf -- "$TEMP_DIR"
+    if [ "$INSTALL_ROLLBACK_FAILED" = "true" ]; then
+        exit 70
+    fi
+    exit "$cleanup_status"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 for source_file in "$SOURCE_HEALTH" "$SOURCE_SELFHEAL" "$SOURCE_LEASE" "$SOURCE_SUPERVISOR" \
-    "$SOURCE_PLIST" \
+    "$SOURCE_PLIST" "$SOURCE_SELFHEAL_PLIST" \
     "$SOURCE_FRONTDOOR_CONFIG" "$SOURCE_FRONTDOOR_PLIST" "$SOURCE_ALIAS_PLIST" \
     "$SOURCE_PF_ANCHOR" "$SOURCE_PF_GUARD" "$SOURCE_PF_GUARD_PLIST" \
     "$SOURCE_PF_ENABLE" "$SOURCE_PF_ENABLE_PLIST"; do
@@ -104,6 +139,8 @@ health_path_escaped="$(sed_escape "$INSTALLED_HEALTH")"
 supervisor_path_escaped="$(sed_escape "$INSTALLED_SUPERVISOR")"
 working_directory_escaped="$(sed_escape "$HOME")"
 log_path_escaped="$(sed_escape "$HEALTH_LOG")"
+selfheal_path_escaped="$(sed_escape "$INSTALLED_SELFHEAL")"
+selfheal_log_path_escaped="$(sed_escape "$SELFHEAL_LOG")"
 sed \
     -e "s|{{ HEALTHCHECK_PATH }}|${health_path_escaped}|g" \
     -e "s|{{ SUPERVISOR_PATH }}|${supervisor_path_escaped}|g" \
@@ -112,6 +149,14 @@ sed \
     "$SOURCE_PLIST" > "$RENDERED_PLIST"
 plutil -lint "$RENDERED_PLIST" >/dev/null ||
     fail "rendered health LaunchAgent is not a valid plist"
+sed \
+    -e "s|{{ SELFHEAL_PATH }}|${selfheal_path_escaped}|g" \
+    -e "s|{{ SUPERVISOR_PATH }}|${supervisor_path_escaped}|g" \
+    -e "s|{{ WORKING_DIRECTORY }}|${working_directory_escaped}|g" \
+    -e "s|{{ LOG_PATH }}|${selfheal_log_path_escaped}|g" \
+    "$SOURCE_SELFHEAL_PLIST" > "$RENDERED_SELFHEAL_PLIST"
+plutil -lint "$RENDERED_SELFHEAL_PLIST" >/dev/null ||
+    fail "rendered self-heal LaunchAgent is not a valid plist"
 
 require_safe_target()
 {
@@ -184,6 +229,9 @@ test_cutover_lease()
         *[!0-9a-f]*|"") return 1 ;;
     esac
     [ "${#lease_token}" -ge 32 ] && [ "${#lease_token}" -le 64 ] || return 1
+    [ "${NEXTLEVELAPEX_DNS_CUTOVER_OWNER_PID:-}" = "$lease_owner_pid" ] &&
+        [ "${NEXTLEVELAPEX_DNS_CUTOVER_TOKEN:-}" = "$lease_token" ] ||
+        return 1
     lease_now="$(date +%s)"
     [ "$lease_owner_started" -le "$lease_created" ] &&
         [ "$lease_created" -le $(( lease_now + 30 )) ] &&
@@ -256,6 +304,34 @@ check_plist()
         fail "health LaunchAgent script path mismatch"
     [ "$(plutil -extract StartInterval raw -o - "$INSTALLED_PLIST")" = "300" ] ||
         fail "health LaunchAgent interval mismatch"
+}
+
+check_selfheal_plist()
+{
+    require_safe_target "$INSTALLED_SELFHEAL_PLIST"
+    [ -f "$INSTALLED_SELFHEAL_PLIST" ] || fail "self-heal LaunchAgent is not installed"
+    [ "$(stat -f %Su "$INSTALLED_SELFHEAL_PLIST")" = "$(id -un)" ] ||
+        fail "self-heal LaunchAgent is not owned by the current user"
+    [ "$(stat -f %Lp "$INSTALLED_SELFHEAL_PLIST")" = "644" ] ||
+        fail "self-heal LaunchAgent mode is not 644"
+    plutil -lint "$INSTALLED_SELFHEAL_PLIST" >/dev/null ||
+        fail "installed self-heal LaunchAgent is invalid"
+    cmp -s "$RENDERED_SELFHEAL_PLIST" "$INSTALLED_SELFHEAL_PLIST" ||
+        fail "self-heal LaunchAgent content differs from the rendered source asset"
+    [ "$(plutil -extract Label raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "com.nextlevelapex.dns-selfheal" ] ||
+        fail "self-heal LaunchAgent label mismatch"
+    [ "$(plutil -extract ProgramArguments.0 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "$INSTALLED_SUPERVISOR" ] ||
+        fail "self-heal LaunchAgent supervisor mismatch"
+    [ "$(plutil -extract ProgramArguments.1 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "--timeout" ] ||
+        fail "self-heal LaunchAgent timeout flag mismatch"
+    [ "$(plutil -extract ProgramArguments.2 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "300" ] ||
+        fail "self-heal LaunchAgent hard deadline mismatch"
+    [ "$(plutil -extract ProgramArguments.3 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "--" ] ||
+        fail "self-heal LaunchAgent command separator mismatch"
+    [ "$(plutil -extract ProgramArguments.4 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "/bin/zsh" ] ||
+        fail "self-heal LaunchAgent interpreter mismatch"
+    [ "$(plutil -extract ProgramArguments.5 raw -o - "$INSTALLED_SELFHEAL_PLIST")" = "$INSTALLED_SELFHEAL" ] ||
+        fail "self-heal LaunchAgent script path mismatch"
 }
 
 check_root_asset()
@@ -376,21 +452,166 @@ check_pf_enable_loaded_state()
         fail "loaded PF enable-token owner program is stale"
     [ "$enable_arguments" = "$INSTALLED_PF_ENABLE" ] ||
         fail "loaded PF enable-token owner arguments are stale"
-    [ "$enable_interval" = "10" ] ||
+    [ "$enable_interval" = "300" ] ||
         fail "loaded PF enable-token owner interval is stale"
     printf '%s\n' "$enable_state" |
         grep -Eq '^[[:space:]]*(state = running|last exit code = 0)$' ||
         fail "loaded PF enable-token owner is neither running nor last-successful"
 }
 
+check_selfheal_loaded_state()
+{
+    selfheal_state="$(launchctl print "gui/$(id -u)/com.nextlevelapex.dns-selfheal" 2>/dev/null)" ||
+        fail "self-heal LaunchAgent is not loaded"
+    selfheal_loaded_path="$(
+        printf '%s\n' "$selfheal_state" |
+            sed -n 's/^[[:space:]]*path = //p' |
+            head -n 1
+    )"
+    selfheal_loaded_program="$(
+        printf '%s\n' "$selfheal_state" |
+            sed -n 's/^[[:space:]]*program = //p' |
+            head -n 1
+    )"
+    selfheal_loaded_arguments="$(
+        printf '%s\n' "$selfheal_state" |
+            awk '
+                /^[[:space:]]*arguments = \{$/ { active=1; next }
+                active && /^[[:space:]]*\}$/ { exit }
+                active { sub(/^[[:space:]]*/, ""); if (length) print }
+            '
+    )"
+    selfheal_expected_arguments="$(printf '%s\n%s\n%s\n%s\n%s\n%s' \
+        "$INSTALLED_SUPERVISOR" "--timeout" "300" "--" "/bin/zsh" \
+        "$INSTALLED_SELFHEAL")"
+    selfheal_loaded_working_directory="$(
+        printf '%s\n' "$selfheal_state" |
+            sed -n 's/^[[:space:]]*working directory = //p' |
+            head -n 1
+    )"
+    selfheal_loaded_stdout="$(
+        printf '%s\n' "$selfheal_state" |
+            sed -n 's/^[[:space:]]*stdout path = //p' |
+            head -n 1
+    )"
+    selfheal_loaded_stderr="$(
+        printf '%s\n' "$selfheal_state" |
+            sed -n 's/^[[:space:]]*stderr path = //p' |
+            head -n 1
+    )"
+    selfheal_loaded_path_env="$(
+        printf '%s\n' "$selfheal_state" |
+            awk '
+                /^[[:space:]]*environment = \{$/ { active=1; next }
+                active && /^[[:space:]]*\}$/ { exit }
+                active && /^[[:space:]]*PATH => / {
+                    sub(/^[[:space:]]*PATH => /, "")
+                    print
+                    exit
+                }
+            '
+    )"
+
+    [ "$selfheal_loaded_path" = "$INSTALLED_SELFHEAL_PLIST" ] ||
+        fail "loaded self-heal LaunchAgent plist path is stale"
+    [ "$selfheal_loaded_program" = "$INSTALLED_SUPERVISOR" ] ||
+        fail "loaded self-heal LaunchAgent program is stale"
+    [ "$selfheal_loaded_arguments" = "$selfheal_expected_arguments" ] ||
+        fail "loaded self-heal LaunchAgent arguments are stale"
+    [ "$selfheal_loaded_working_directory" = "$HOME" ] ||
+        fail "loaded self-heal LaunchAgent working directory is stale"
+    if [ "$selfheal_loaded_stdout" != "$SELFHEAL_LOG" ] ||
+        [ "$selfheal_loaded_stderr" != "$SELFHEAL_LOG" ]; then
+        fail "loaded self-heal LaunchAgent log paths are stale"
+    fi
+    [ "$selfheal_loaded_path_env" = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" ] ||
+        fail "loaded self-heal LaunchAgent PATH is stale"
+}
+
+check_system_job_loaded_state()
+{
+    system_label="$1"
+    system_plist="$2"
+    system_program="$3"
+    system_expected_arguments="$4"
+    system_expected_interval="$5"
+    system_state_requirement="$6"
+    system_state="$(launchctl print "system/$system_label" 2>/dev/null)" ||
+        fail "$system_label LaunchDaemon is not loaded"
+    system_loaded_path="$(
+        printf '%s\n' "$system_state" |
+            sed -n 's/^[[:space:]]*path = //p' |
+            head -n 1
+    )"
+    system_loaded_program="$(
+        printf '%s\n' "$system_state" |
+            sed -n 's/^[[:space:]]*program = //p' |
+            head -n 1
+    )"
+    system_loaded_arguments="$(
+        printf '%s\n' "$system_state" |
+            awk '
+                /^[[:space:]]*arguments = \{$/ { active=1; next }
+                active && /^[[:space:]]*\}$/ { exit }
+                active { sub(/^[[:space:]]*/, ""); if (length) print }
+            '
+    )"
+    system_loaded_interval="$(
+        printf '%s\n' "$system_state" |
+            sed -n 's/^[[:space:]]*run interval = \([0-9][0-9]*\) seconds$/\1/p' |
+            head -n 1
+    )"
+
+    [ "$system_loaded_path" = "$system_plist" ] ||
+        fail "$system_label loaded plist path is stale"
+    [ "$system_loaded_program" = "$system_program" ] ||
+        fail "$system_label loaded program is stale"
+    [ "$system_loaded_arguments" = "$system_expected_arguments" ] ||
+        fail "$system_label loaded arguments are stale"
+    [ "$system_loaded_interval" = "$system_expected_interval" ] ||
+        fail "$system_label loaded interval is stale"
+    case "$system_state_requirement" in
+        running)
+            printf '%s\n' "$system_state" |
+                grep -Eq '^[[:space:]]*state = running$' ||
+                fail "$system_label is not running"
+            ;;
+        running-or-success)
+            printf '%s\n' "$system_state" |
+                grep -Eq '^[[:space:]]*(state = running|last exit code = 0)$' ||
+                fail "$system_label is neither running nor last-successful"
+            ;;
+        *) fail "internal state requirement is invalid for $system_label" ;;
+    esac
+}
+
+check_root_loaded_state()
+{
+    frontdoor_arguments="$(printf '%s\n%s\n%s' \
+        "$INSTALLED_FRONTDOOR_BIN" "-conf" "$INSTALLED_FRONTDOOR_CONFIG")"
+    alias_command='/sbin/ifconfig lo0 | /usr/bin/grep -q "inet 127.0.0.2 " || /sbin/ifconfig lo0 alias 127.0.0.2 up'
+    alias_arguments="$(printf '%s\n%s\n%s' "/bin/sh" "-c" "$alias_command")"
+
+    check_system_job_loaded_state \
+        "com.nextlevelapex.coredns-frontdoor" "$INSTALLED_FRONTDOOR_PLIST" \
+        "$INSTALLED_FRONTDOOR_BIN" "$frontdoor_arguments" "" "running"
+    check_system_job_loaded_state \
+        "com.nextlevelapex.lo0-alias" "$INSTALLED_ALIAS_PLIST" "/bin/sh" \
+        "$alias_arguments" "300" "running-or-success"
+    check_system_job_loaded_state \
+        "com.nextlevelapex.dns-pf" "$INSTALLED_PF_GUARD_PLIST" \
+        "$INSTALLED_PF_GUARD" "$INSTALLED_PF_GUARD" "300" "running-or-success"
+}
+
 report_hashes()
 {
-    printf 'WATCHDOG_ASSETS=ok HEALTH_SHA256=%s SELFHEAL_SHA256=%s LEASE_SHA256=%s SUPERVISOR_SHA256=%s PLIST_SHA256=%s FRONTDOOR_BIN_SHA256=%s FRONTDOOR_CONFIG_SHA256=%s PF_ANCHOR_SHA256=%s PF_GUARD_SHA256=%s PF_GUARD_PLIST_SHA256=%s PF_ENABLE_SHA256=%s PF_ENABLE_PLIST_SHA256=%s\n' \
+    printf 'WATCHDOG_ASSETS=ok HEALTH_SHA256=%s SELFHEAL_SHA256=%s LEASE_SHA256=%s SUPERVISOR_SHA256=%s PLIST_SHA256=%s SELFHEAL_PLIST_SHA256=%s FRONTDOOR_BIN_SHA256=%s FRONTDOOR_CONFIG_SHA256=%s PF_ANCHOR_SHA256=%s PF_GUARD_SHA256=%s PF_GUARD_PLIST_SHA256=%s PF_ENABLE_SHA256=%s PF_ENABLE_PLIST_SHA256=%s\n' \
         "$(sha256 "$INSTALLED_HEALTH")" \
         "$(sha256 "$INSTALLED_SELFHEAL")" \
         "$(sha256 "$INSTALLED_LEASE")" \
         "$(sha256 "$INSTALLED_SUPERVISOR")" \
         "$(sha256 "$INSTALLED_PLIST")" \
+        "$(sha256 "$INSTALLED_SELFHEAL_PLIST")" \
         "$(sha256 "$INSTALLED_FRONTDOOR_BIN")" \
         "$(sha256 "$INSTALLED_FRONTDOOR_CONFIG")" \
         "$(sha256 "$INSTALLED_PF_ANCHOR")" \
@@ -407,6 +628,7 @@ check_content()
     check_script "$SOURCE_LEASE" "$INSTALLED_LEASE" "cutover lease wrapper"
     check_script "$SOURCE_SUPERVISOR" "$INSTALLED_SUPERVISOR" "health process supervisor"
     check_plist
+    check_selfheal_plist
     check_root_frontdoor
     check_root_pf_assets
 }
@@ -492,6 +714,8 @@ check_loaded_state()
         printf '%s\n' "$loaded_state" |
             grep -Eq '^[[:space:]]*(state = running|last exit code = 0)$' ||
             fail "loaded health LaunchAgent is neither running nor last-successful"
+        check_selfheal_loaded_state
+        check_root_loaded_state
         check_pf_enable_loaded_state
     fi
 }
@@ -506,6 +730,15 @@ fi
 test_cutover_lease ||
     fail "--install requires a live canonical cutover lease"
 
+# A user-watchdog update is safe only while the independent privileged
+# recovery plane is already exact and loaded. Prove it before creating a
+# preimage or touching an installed target, then prove it again inside the
+# rollback transaction after the final rename.
+check_root_frontdoor
+check_root_pf_assets
+check_root_loaded_state
+check_pf_enable_loaded_state
+
 for directory in "$INSTALL_ROOT" "$INSTALL_BIN" "$HOME/Library/LaunchAgents"; do
     [ ! -L "$directory" ] || fail "refusing symlink directory: $directory"
 done
@@ -517,21 +750,25 @@ backup_dir="$INSTALL_ROOT/backups/watchdog-reconcile-${timestamp}"
 mkdir -p "$backup_dir"
 
 for target in "$INSTALLED_HEALTH" "$INSTALLED_SELFHEAL" "$INSTALLED_LEASE" \
-    "$INSTALLED_SUPERVISOR" "$INSTALLED_PLIST"; do
+    "$INSTALLED_SUPERVISOR" "$INSTALLED_PLIST" "$INSTALLED_SELFHEAL_PLIST"; do
     require_safe_target "$target"
+    backup_name="$(basename -- "$target")"
     if [ -f "$target" ]; then
-        cp -p "$target" "$backup_dir/$(basename -- "$target")"
-        cmp -s "$target" "$backup_dir/$(basename -- "$target")" ||
+        cp -p "$target" "$backup_dir/$backup_name"
+        cmp -s "$target" "$backup_dir/$backup_name" ||
             fail "backup validation failed for $target"
+    else
+        : > "$backup_dir/.absent-$backup_name"
+        chmod 600 "$backup_dir/.absent-$backup_name"
     fi
 done
 
-install_atomic()
+stage_install()
 {
     source_file="$1"
     target="$2"
     mode_bits="$3"
-    stage="${target}.tmp.$$"
+    stage="$4"
 
     if [ -e "$stage" ] || [ -L "$stage" ]; then
         fail "unsafe staging path exists: $stage"
@@ -539,17 +776,78 @@ install_atomic()
     install -m "$mode_bits" "$source_file" "$stage"
     cmp -s "$source_file" "$stage" ||
         fail "staging validation failed for $target"
-    mv -f "$stage" "$target"
 }
 
-test_cutover_lease ||
-    fail "cutover lease was lost before installed-file mutation"
-install_atomic "$SOURCE_HEALTH" "$INSTALLED_HEALTH" 700
-install_atomic "$SOURCE_SELFHEAL" "$INSTALLED_SELFHEAL" 700
-install_atomic "$SOURCE_LEASE" "$INSTALLED_LEASE" 700
-install_atomic "$SOURCE_SUPERVISOR" "$INSTALLED_SUPERVISOR" 700
-install_atomic "$RENDERED_PLIST" "$INSTALLED_PLIST" 644
+restore_installed_target()
+{
+    restore_target="$1"
+    restore_name="$(basename -- "$restore_target")"
+    restore_backup="$backup_dir/$restore_name"
+    restore_absent="$backup_dir/.absent-$restore_name"
+    restore_stage="${restore_target}.rollback.$$"
+
+    [ ! -L "$restore_target" ] &&
+        { [ ! -e "$restore_target" ] || [ -f "$restore_target" ]; } ||
+        return 1
+    [ ! -e "$restore_stage" ] && [ ! -L "$restore_stage" ] || return 1
+    if [ -f "$restore_backup" ] && [ ! -L "$restore_backup" ]; then
+        cp -p "$restore_backup" "$restore_stage" || return 1
+        cmp -s "$restore_backup" "$restore_stage" || return 1
+        mv -f "$restore_stage" "$restore_target" || return 1
+        cmp -s "$restore_backup" "$restore_target" || return 1
+        return 0
+    fi
+    [ -f "$restore_absent" ] && [ ! -L "$restore_absent" ] || return 1
+    rm -f -- "$restore_target"
+    [ ! -e "$restore_target" ] && [ ! -L "$restore_target" ]
+}
+
+rollback_install_transaction()
+{
+    rollback_status=0
+    restore_installed_target "$INSTALLED_HEALTH" || rollback_status=1
+    restore_installed_target "$INSTALLED_SELFHEAL" || rollback_status=1
+    restore_installed_target "$INSTALLED_LEASE" || rollback_status=1
+    restore_installed_target "$INSTALLED_SUPERVISOR" || rollback_status=1
+    restore_installed_target "$INSTALLED_PLIST" || rollback_status=1
+    restore_installed_target "$INSTALLED_SELFHEAL_PLIST" || rollback_status=1
+    [ "$rollback_status" -eq 0 ]
+}
+
+HEALTH_STAGE="${INSTALLED_HEALTH}.tmp.$$"
+SELFHEAL_STAGE="${INSTALLED_SELFHEAL}.tmp.$$"
+LEASE_STAGE="${INSTALLED_LEASE}.tmp.$$"
+SUPERVISOR_STAGE="${INSTALLED_SUPERVISOR}.tmp.$$"
+PLIST_STAGE="${INSTALLED_PLIST}.tmp.$$"
+SELFHEAL_PLIST_STAGE="${INSTALLED_SELFHEAL_PLIST}.tmp.$$"
+stage_install "$SOURCE_HEALTH" "$INSTALLED_HEALTH" 700 "$HEALTH_STAGE"
+stage_install "$SOURCE_SELFHEAL" "$INSTALLED_SELFHEAL" 700 "$SELFHEAL_STAGE"
+stage_install "$SOURCE_LEASE" "$INSTALLED_LEASE" 700 "$LEASE_STAGE"
+stage_install "$SOURCE_SUPERVISOR" "$INSTALLED_SUPERVISOR" 700 "$SUPERVISOR_STAGE"
+stage_install "$RENDERED_PLIST" "$INSTALLED_PLIST" 644 "$PLIST_STAGE"
+stage_install "$RENDERED_SELFHEAL_PLIST" "$INSTALLED_SELFHEAL_PLIST" 644 \
+    "$SELFHEAL_PLIST_STAGE"
+
+commit_staged_target()
+{
+    commit_stage="$1"
+    commit_target="$2"
+    test_cutover_lease ||
+        fail "cutover lease was lost before installed-file mutation"
+    mv -f "$commit_stage" "$commit_target"
+}
+
+INSTALL_TRANSACTION_ACTIVE=true
+commit_staged_target "$SUPERVISOR_STAGE" "$INSTALLED_SUPERVISOR"
+commit_staged_target "$SELFHEAL_STAGE" "$INSTALLED_SELFHEAL"
+commit_staged_target "$LEASE_STAGE" "$INSTALLED_LEASE"
+commit_staged_target "$SELFHEAL_PLIST_STAGE" "$INSTALLED_SELFHEAL_PLIST"
+commit_staged_target "$PLIST_STAGE" "$INSTALLED_PLIST"
+commit_staged_target "$HEALTH_STAGE" "$INSTALLED_HEALTH"
 check_content
+check_root_loaded_state
+check_pf_enable_loaded_state
+INSTALL_TRANSACTION_ACTIVE=false
 report_hashes
 printf 'WATCHDOG_INSTALL=complete BACKUP=%s LAUNCHD_RELOAD=not_performed ACTIVATION=required\n' \
     "$backup_dir"

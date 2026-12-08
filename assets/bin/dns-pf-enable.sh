@@ -16,9 +16,13 @@ readonly MAIN_FILE="/etc/pf.conf"
 readonly TOKEN_FILE="/var/run/com.nextlevelapex.dns-pf.token"
 readonly LOCK_FILE="/var/run/com.nextlevelapex.dns-pf-enable.lock"
 readonly TAG="com.nextlevelapex.dns-pf-enable"
+readonly REPAIR_DIR="/var/backups/com.nextlevelapex.dns-pf-attachment"
 
 new_token=""
 token_committed=false
+repair_pending=false
+repair_disk_changed=false
+repair_live_changed=false
 
 log()
 {
@@ -53,11 +57,6 @@ fail()
     log "ERROR: $*"
     exit 1
 }
-
-trap release_uncommitted_token EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 [ "$(/usr/bin/id -u)" -eq 0 ] || fail "must run as root"
 
@@ -151,6 +150,162 @@ live_main_filter_contract()
     '
 }
 
+# Recovery is intentionally narrower than PF's grammar: unknown main rules
+# require an operator, never an automatic rewrite of a VPN or another policy.
+disk_attachment_state()
+{
+    if main_config_contract; then
+        printf '%s\n' present
+    elif [ "$(normalized_config "$MAIN_FILE")" = 'scrub-anchor "com.apple/*"
+nat-anchor "com.apple/*"
+rdr-anchor "com.apple/*"
+dummynet-anchor "com.apple/*"
+anchor "com.apple/*"
+load anchor "com.apple" from "/etc/pf.anchors/com.apple"' ]; then
+        printf '%s\n' missing
+    else
+        return 1
+    fi
+}
+
+live_attachment_state()
+{
+    /usr/bin/awk '
+        /^scrub-anchor "com.apple\/\*" all fragment reassemble$/ {next}
+        /^scrub-anchor "com.apple.internet-sharing" all fragment reassemble$/ {next}
+        /^anchor "com.apple.internet-sharing" all$/ {next}
+        /^anchor "com.nextlevelapex.dns" all$/ {custom++; if (apple) bad=1; next}
+        /^anchor "com.apple\/\*" all$/ {apple++; next}
+        {bad=1}
+        END {
+            if (bad || apple != 1 || custom > 1) exit 1
+            print (custom == 1 ? "present" : "missing")
+        }
+    '
+}
+
+rollback_attachment()
+{
+    [ "$repair_pending" = true ] || return 0
+    rollback_ok=true
+    # Never overwrite a concurrent, unrecognized policy change during rollback.
+    if [ "$repair_live_changed" = true ]; then
+        current="$(/sbin/pfctl -sr 2>/dev/null)" || current=unreadable
+        if [ "$current" = "$(cat "$REPAIR_DIR/filter.after")" ] ||
+           [ "$current" = "$(cat "$REPAIR_DIR/filter.before")" ]; then
+            /sbin/pfctl -R -f "$REPAIR_DIR/filter.before" >/dev/null 2>&1 || rollback_ok=false
+        else
+            rollback_ok=false
+        fi
+        # Keep an already-loaded canonical child: detaching it restores main
+        # behavior without racing the separate child guard or clearing states.
+    fi
+    if [ "$repair_disk_changed" = true ]; then
+        if /usr/bin/cmp -s "$MAIN_FILE" "$REPAIR_DIR/main.after" ||
+           /usr/bin/cmp -s "$MAIN_FILE" "$REPAIR_DIR/main.before"; then
+            /usr/bin/install -o root -g wheel -m 644 "$REPAIR_DIR/main.before" "$MAIN_FILE" || rollback_ok=false
+        else
+            rollback_ok=false
+        fi
+    fi
+    [ "$(/sbin/pfctl -sr 2>/dev/null)" = "$(cat "$REPAIR_DIR/filter.before")" ] || rollback_ok=false
+    [ "$(/sbin/pfctl -sn 2>/dev/null)" = "$(cat "$REPAIR_DIR/nat.before")" ] || rollback_ok=false
+    /usr/bin/cmp -s "$MAIN_FILE" "$REPAIR_DIR/main.before" || rollback_ok=false
+    printf 'failed rollback_ok=%s\n' "$rollback_ok" > "$REPAIR_DIR/status"
+    log "attachment_repair_failed rollback_ok=$rollback_ok automatic_retry=blocked backup=$REPAIR_DIR"
+}
+
+repair_missing_attachment()
+{
+    validate_root_file "$MAIN_FILE" 644
+    validate_root_file "$ANCHOR_FILE" 644
+    validate_anchor_contract
+    disk_state="$(disk_attachment_state)" || fail "ambiguous on-disk PF attachment; manual review required"
+    filter_before="$(/sbin/pfctl -sr 2>/dev/null)" || fail "cannot snapshot live main filter"
+    # Healthy, non-stock policies are not rewritten or unnecessarily rejected.
+    if [ "$disk_state" = present ] &&
+       printf '%s\n' "$filter_before" | live_main_filter_contract; then
+        return 0
+    fi
+    live_state="$(printf '%s\n' "$filter_before" | live_attachment_state)" ||
+        fail "ambiguous live PF attachment; manual review required"
+    nat_before="$(/sbin/pfctl -sn 2>/dev/null)" || fail "cannot snapshot live NAT"
+    child_before="$(/sbin/pfctl -a "$ANCHOR_NAME" -sr 2>/dev/null)" || fail "cannot snapshot DNS child"
+    child_nat_before="$(/sbin/pfctl -a "$ANCHOR_NAME" -sn 2>/dev/null)" || fail "cannot snapshot DNS child NAT"
+    [ -z "$child_nat_before" ] || fail "unexpected DNS child NAT; manual review required"
+    desired="$(/sbin/pfctl -vnf "$ANCHOR_FILE" 2>/dev/null)" || fail "child policy does not parse"
+    desired_filter="$(printf '%s\n' "$desired" | /usr/bin/awk '/^(pass|block) /')"
+    [ -n "$desired_filter" ] || fail "empty parsed child policy"
+    [ -z "$child_before" ] || [ "$child_before" = "$desired_filter" ] ||
+        fail "conflicting live DNS child; manual review required"
+    [ "$(/usr/bin/wc -c < "$MAIN_FILE")" -le 65536 ] || fail "main config exceeds repair size budget"
+    [ "${#nat_before}" -le 65536 ] || fail "NAT snapshot exceeds repair size budget"
+
+    # One fixed, root-private rollback slot; failures latch instead of looping.
+    if [ -e "$REPAIR_DIR" ] || [ -L "$REPAIR_DIR" ]; then
+        [ -d "$REPAIR_DIR" ] && [ ! -L "$REPAIR_DIR" ] &&
+            [ "$(/usr/bin/stat -f '%Su:%Sg:%Lp' "$REPAIR_DIR")" = root:wheel:700 ] ||
+            fail "unsafe attachment backup directory"
+        validate_root_file "$REPAIR_DIR/status" 600
+        [ "$(cat "$REPAIR_DIR/status")" = complete ] ||
+            fail "previous attachment repair incomplete; automatic retry blocked"
+        for item in "$REPAIR_DIR"/*; do
+            [ -f "$item" ] && [ ! -L "$item" ] || fail "unsafe attachment backup entry"
+        done
+    else
+        /bin/mkdir -m 700 "$REPAIR_DIR"
+    fi
+    printf '%s\n' preparing > "$REPAIR_DIR/status"
+    /bin/cp -p "$MAIN_FILE" "$REPAIR_DIR/main.before"
+    printf '%s\n' "$filter_before" > "$REPAIR_DIR/filter.before"
+    printf '%s\n' "$nat_before" > "$REPAIR_DIR/nat.before"
+    printf '%s\n' "$child_before" > "$REPAIR_DIR/child.before"
+    printf '%s\n' "$child_nat_before" > "$REPAIR_DIR/child-nat.before"
+    if [ "$disk_state" = missing ]; then
+        /usr/bin/awk '
+            /^[[:space:]]*anchor "com.apple\/\*"[[:space:]]*$/ {
+                print "anchor \"com.nextlevelapex.dns\""
+                print "load anchor \"com.nextlevelapex.dns\" from \"/etc/pf.anchors/com.nextlevelapex.dns\""
+            }
+            {print}
+        ' "$MAIN_FILE" > "$REPAIR_DIR/main.after"
+    else
+        /bin/cp "$MAIN_FILE" "$REPAIR_DIR/main.after"
+    fi
+    if [ "$live_state" = missing ]; then
+        printf '%s\n' "$filter_before" | /usr/bin/awk '
+            /^anchor "com.apple\/\*" all$/ {print "anchor \"com.nextlevelapex.dns\" all"}
+            {print}
+        ' > "$REPAIR_DIR/filter.after"
+    else
+        printf '%s\n' "$filter_before" > "$REPAIR_DIR/filter.after"
+    fi
+    /sbin/pfctl -vnf "$REPAIR_DIR/main.after" >/dev/null 2>&1 || fail "proposed main config fails syntax check"
+    /sbin/pfctl -vnf "$REPAIR_DIR/filter.after" >/dev/null 2>&1 || fail "proposed live filter fails syntax check"
+    /usr/bin/cmp -s "$MAIN_FILE" "$REPAIR_DIR/main.before" &&
+        [ "$(/sbin/pfctl -sr 2>/dev/null)" = "$filter_before" ] &&
+        [ "$(/sbin/pfctl -sn 2>/dev/null)" = "$nat_before" ] || fail "PF changed during preparation"
+    repair_pending=true
+    if [ "$disk_state" = missing ]; then
+        repair_disk_changed=true
+        /usr/bin/install -o root -g wheel -m 644 "$REPAIR_DIR/main.after" "$MAIN_FILE"
+    fi
+    # Load only our child, then attach it using a filter-only transaction.
+    # Never reload main NAT/options, flush PF, or remove established states.
+    /sbin/pfctl -a "$ANCHOR_NAME" -f "$ANCHOR_FILE" >/dev/null 2>&1 || fail "child load failed"
+    if [ "$live_state" = missing ]; then
+        [ "$(/sbin/pfctl -sr 2>/dev/null)" = "$filter_before" ] || fail "main filter changed before attachment"
+        repair_live_changed=true
+        /sbin/pfctl -R -f "$REPAIR_DIR/filter.after" >/dev/null 2>&1 || fail "main attachment load failed"
+    fi
+    prove_policy_ready
+    [ "$(/sbin/pfctl -sr 2>/dev/null)" = "$(cat "$REPAIR_DIR/filter.after")" ] &&
+        [ "$(/sbin/pfctl -sn 2>/dev/null)" = "$nat_before" ] || fail "post-repair filter or NAT preservation failed"
+    printf '%s\n' complete > "$REPAIR_DIR/status"
+    repair_pending=false
+    log "attachment_repair_complete disk_before=$disk_state live_before=$live_state nat_preserved=true backup=$REPAIR_DIR"
+}
+
 prove_policy_ready()
 {
     validate_root_file "$MAIN_FILE" 644
@@ -224,6 +379,7 @@ publish_token()
 
 own_pf_enable_reference()
 {
+    repair_missing_attachment
     prove_policy_ready
 
     if validate_token_file_if_present; then
@@ -265,6 +421,11 @@ prepare_lock_file()
     /bin/chmod 0600 "$LOCK_FILE"
     validate_root_file "$LOCK_FILE" 600
 }
+
+trap 'rollback_attachment; release_uncommitted_token' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 case "${1:-}" in
     "")

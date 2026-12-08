@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -114,10 +115,10 @@ def test_root_installer_outage_probes_cover_the_stopped_socket_fallback_envelope
         assert 'dns_answer "$FRONTDOOR_DNS" 53 udp "$OUTAGE_DNS_TIMEOUT_SECONDS"' in proof
         assert 'dns_answer "$FRONTDOOR_DNS" 53 tcp "$OUTAGE_DNS_TIMEOUT_SECONDS"' in proof
         assert (
-            'dnssec_valid_signed_answer "$FRONTDOOR_DNS" 53 udp ' '"$OUTAGE_DNS_TIMEOUT_SECONDS"'
+            'dnssec_valid_signed_answer "$FRONTDOOR_DNS" 53 udp "$OUTAGE_DNS_TIMEOUT_SECONDS"'
         ) in proof
         assert (
-            'dnssec_valid_signed_answer "$FRONTDOOR_DNS" 53 tcp ' '"$OUTAGE_DNS_TIMEOUT_SECONDS"'
+            'dnssec_valid_signed_answer "$FRONTDOOR_DNS" 53 tcp "$OUTAGE_DNS_TIMEOUT_SECONDS"'
         ) in proof
         assert 'dnssec_servfail "$FRONTDOOR_DNS" 53 udp "$OUTAGE_DNS_TIMEOUT_SECONDS"' in proof
         assert 'dnssec_servfail "$FRONTDOOR_DNS" 53 tcp "$OUTAGE_DNS_TIMEOUT_SECONDS"' in proof
@@ -134,8 +135,8 @@ def test_root_installer_outage_probes_cover_the_stopped_socket_fallback_envelope
     assert 'arm_resume_watchdog "$SINGLE_OUTAGE_RESUME_WATCHDOG_SECONDS"' in first_proof
     assert 'arm_resume_watchdog "$DUAL_OUTAGE_RESUME_WATCHDOG_SECONDS"' in full_proof
     assert 'arm_dnscrypt_resume_watchdog "$DUAL_OUTAGE_RESUME_WATCHDOG_SECONDS"' in full_proof
-    assert 'outage proof failed at $outage_proof_step' in source
-    assert 'outage did not retain encrypted DoT Internet at $outage_proof_step' in source
+    assert "outage proof failed at $outage_proof_step" in source
+    assert "outage did not retain encrypted DoT Internet at $outage_proof_step" in source
 
     signed_proof = source.split("dnssec_valid_signed_answer()\n{", 1)[1].split(
         "\n}\n\nfiltering_exact()", 1
@@ -334,7 +335,13 @@ test_colima_bridge_dns_policy() { return 0; }
         'repair_mode="$(classify_repair_mode'
     )
 
-    authorization = source.split("authorize_mutation_attempt() {", 1)[1].split(
+    preflight = source.split("mutation_preflight() {", 1)[1].split(
+        "\n}\n\ncommit_mutation_attempt()", 1
+    )[0]
+    commit = source.split("commit_mutation_attempt() {", 1)[1].split(
+        "\n}\n\nrun_repair_mutation()", 1
+    )[0]
+    mutation_runner = source.split("run_repair_mutation() {", 1)[1].split(
         "\n}\n\nstart_existing_profile()", 1
     )[0]
     for gate in (
@@ -345,12 +352,21 @@ test_colima_bridge_dns_policy() { return 0; }
         "test_coredns_runtime",
         "prove_encrypted_recovery_plane_now",
     ):
-        assert authorization.count(gate) == 2
-    assert authorization.index("prove_encrypted_recovery_plane_now") < authorization.index(
+        assert preflight.count(gate) == 1
+        assert commit.count(gate) == 1
+        assert mutation_runner.count(gate) == 1
+    assert preflight.index("prove_encrypted_recovery_plane_now") < preflight.index(
         "mode_budget_available"
     )
-    assert authorization.rindex("prove_encrypted_recovery_plane_now") > authorization.index(
-        "write_state"
+    assert commit.index("mode_budget_available") < commit.index(
+        "prove_encrypted_recovery_plane_now"
+    )
+    assert commit.index("prove_encrypted_recovery_plane_now") < commit.index(
+        "mode_attempts=$(( mode_attempts + 1 ))"
+    )
+    assert commit.index("mode_attempts=$(( mode_attempts + 1 ))") < commit.index("write_state")
+    assert mutation_runner.index("prove_encrypted_recovery_plane_now") < mutation_runner.index(
+        '"$@" >> "$HUMAN_LOG"'
     )
 
 
@@ -566,7 +582,9 @@ for value in sys.argv[1:]:
     tcp.listen(32)
     sockets.extend((udp, tcp))
 print("ready", flush=True)
-time.sleep(60)
+# Keep both silent listeners present throughout the bounded dig and watchdog
+# proofs. The owning test terminates this fixture in its finally block.
+time.sleep(150)
 """,
             str(primary_port),
             str(dnscrypt_port),
@@ -673,6 +691,38 @@ time.sleep(60)
             )
             assert dnssec.returncode == 0, dnssec.stderr
             assert "status: SERVFAIL," in dnssec.stdout
+
+        # Exercise the real watchdog entry points, not just a generous dig
+        # timeout in this fixture. Their previous two-second budget expired
+        # before the two silent local hops could reach the working DoT stage.
+        for watchdog in (HEALTHCHECK, SELFHEAL):
+            source = _text(watchdog)
+            function_names = (
+                "dns_probe_timeout",
+                "dns_a_answer",
+                "dns_uncached_probe",
+                "test_frontdoor_runtime",
+                "test_system_endpoint",
+            )
+            functions = []
+            for name in function_names:
+                marker = f"{name}() {{"
+                functions.append(marker + source.split(marker, 1)[1].split("\n}\n", 1)[0] + "\n}\n")
+            result = subprocess.run(
+                [
+                    "/bin/zsh",
+                    "-c",
+                    f"FRONTDOOR_ADDRESS=127.0.0.1\nFRONTDOOR_PORT={frontdoor_port}\n"
+                    f"EXPECTED_RESOLVER=127.0.0.1\nSYSTEM_DNS_PORT={frontdoor_port}\n"
+                    + "\n".join(functions)
+                    + "\ntest_frontdoor_runtime && test_system_endpoint",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=35,
+                check=False,
+            )
+            assert result.returncode == 0, f"{watchdog.name}: {result.stderr}"
     finally:
         frontdoor.terminate()
         try:
@@ -686,3 +736,86 @@ time.sleep(60)
         except subprocess.TimeoutExpired:
             blackholes.kill()
             blackholes.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    os.environ.get("NLX_RUN_LIVE_DOT_TESTS") != "1",
+    reason="set NLX_RUN_LIVE_DOT_TESTS=1 for the bounded local fallback proof",
+)
+def test_live_concurrent_fallback_past_silent_primary_to_actual_dnscrypt(
+    tmp_path: Path,
+) -> None:
+    coredns = Path("/Library/Application Support/NextLevelApex/coredns-frontdoor/coredns")
+    dig = shutil.which("dig")
+    assert coredns.exists() and dig is not None
+    backend = subprocess.run(
+        [dig, "+time=2", "+tries=1", "+short", "@127.0.0.1", "-p", "5053", "example.com", "A"],
+        capture_output=True,
+        text=True,
+        timeout=4,
+        check=False,
+    )
+    assert backend.returncode == 0 and _public_ipv4_answers(backend.stdout)
+    frontdoor_port, primary_port = _unused_loopback_ports(2)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent_primary:
+        silent_primary.bind(("127.0.0.1", primary_port))
+        config = tmp_path / "Corefile"
+        config.write_text(
+            _text(FRONTDOOR)
+            .replace(".:53 {", f".:{frontdoor_port} {{", 1)
+            .replace("bind 127.0.0.2", "bind 127.0.0.1", 1)
+            .replace("127.0.0.1:15053", f"127.0.0.1:{primary_port}"),
+            encoding="utf-8",
+        )
+        process = subprocess.Popen(
+            [str(coredns), "-quiet", "-conf", str(config)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(20):
+                assert process.poll() is None
+                try:
+                    with socket.create_connection(("127.0.0.1", frontdoor_port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise AssertionError("isolated CoreDNS did not start within two seconds")
+
+            def query(_: int) -> float:
+                started = time.monotonic()
+                result = subprocess.run(
+                    [
+                        dig,
+                        "+time=6",
+                        "+tries=1",
+                        "+short",
+                        "@127.0.0.1",
+                        "-p",
+                        str(frontdoor_port),
+                        "example.com",
+                        "A",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                elapsed = time.monotonic() - started
+                assert result.returncode == 0, result.stderr + result.stdout
+                assert _public_ipv4_answers(result.stdout), result.stdout
+                return elapsed
+
+            with ThreadPoolExecutor(max_workers=20) as executor:
+                durations = list(executor.map(query, range(20)))
+            assert max(durations) < 6
+            print(f"20 concurrent fallback queries: {min(durations):.3f}-{max(durations):.3f}s")
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

@@ -275,6 +275,42 @@ def test_tunnel_dns_guard_ignores_nonresolver_tunnel_mentions(monkeypatch):
     assert result["active_tunnel_dns_interfaces"] == []
 
 
+def test_tunnel_dns_guard_accepts_realistic_local_mdns_resolver(monkeypatch):
+    output = (
+        "DNS configuration\n\n"
+        "resolver #1\n"
+        "  search domain[0] : mynetworksettings.com\n"
+        "  nameserver[0] : 127.0.0.2\n"
+        "  flags    : Request A records, Request AAAA records\n"
+        "  reach    : 0x00030002 (Reachable,Local Address,Directly Reachable Address)\n\n"
+        "resolver #2\n"
+        "  domain   : local\n"
+        "  options  : mdns\n"
+        "  timeout  : 5\n"
+        "  flags    : Request A records, Request AAAA records\n"
+        "  reach    : 0x00000000 (Not Reachable)\n"
+        "  order    : 300000\n\n"
+        "DNS configuration (for scoped queries)\n\n"
+        "resolver #1\n"
+        "  search domain[0] : mynetworksettings.com\n"
+        "  nameserver[0] : 127.0.0.2\n"
+        "  if_index : 15 (en0)\n"
+        "  flags    : Scoped, Request A records, Request AAAA records\n"
+        "  reach    : 0x00000002 (Reachable)\n"
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_run",
+        lambda cmd, timeout: runtime.CommandOutcome(cmd, 0, output, ""),
+    )
+
+    result = runtime.validate_tunnel_dns_mutation_safety()
+
+    assert result["success"] is True
+    assert result["resolver_interfaces"] == ["en0"]
+    assert result["active_tunnel_dns_interfaces"] == []
+
+
 @pytest.mark.parametrize(
     "output",
     [
@@ -954,7 +990,7 @@ def test_render_coredns_config_matches_mechanically_proven_failover_contract():
 
     assert ".:15053 {" in active_lines
     assert "bind 127.0.0.1" in active_lines
-    assert "forward . 127.0.0.1:53053 127.0.0.1:5053 {" in active_lines
+    assert "forward . 192.168.64.2:53 127.0.0.1:5053 {" in active_lines
     assert "policy sequential" in active_lines
     assert "max_fails 0" in active_lines
     assert "max_connect_attempts 2" in active_lines

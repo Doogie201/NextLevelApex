@@ -13,7 +13,7 @@
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StartInterval</key>
-	<integer>30</integer>
+	<integer>300</integer>
 	<key>StandardOutPath</key>
     <string>/Library/Logs/NextLevelApex/lo0-alias.log</string>
     <key>StandardErrorPath</key>

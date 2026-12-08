@@ -18,7 +18,11 @@ def test_enable_owner_launchdaemon_is_exact_and_recurring() -> None:
         "/Library/Application Support/NextLevelApex/bin/dns-pf-enable.sh"
     ]
     assert parsed["RunAtLoad"] is True
-    assert parsed["StartInterval"] == 10
+    assert parsed["StartInterval"] == 300
+    assert parsed["WatchPaths"] == [
+        "/etc/pf.conf",
+        "/etc/pf.anchors/com.nextlevelapex.dns",
+    ]
     assert parsed["ProcessType"] == "Background"
     assert parsed["ThrottleInterval"] == 5
 
