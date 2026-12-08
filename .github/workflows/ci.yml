@@ -49,6 +49,10 @@ jobs:
         if: matrix.python-version == '3.12'
         run: npm --prefix dashboard test
 
+      - name: Audit dashboard dependencies
+        if: matrix.python-version == '3.12'
+        run: npm --prefix dashboard audit --audit-level=low
+
       - name: 🧼 Dashboard lint
         if: matrix.python-version == '3.12'
         run: npm --prefix dashboard run lint

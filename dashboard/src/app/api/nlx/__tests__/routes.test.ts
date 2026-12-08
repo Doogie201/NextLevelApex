@@ -145,7 +145,9 @@ describe("nlx run API route envelope", () => {
   });
 
   it("returns SINGLE_FLIGHT envelope for concurrent runs and does not execute second command", async () => {
-    let releaseFirstRun: ((value: Awaited<ReturnType<typeof runAllowlistedNlxCommand>>) => void) | null = null;
+    let releaseFirstRun: (value: Awaited<ReturnType<typeof runAllowlistedNlxCommand>>) => void = () => {
+      throw new Error("The first command has not started");
+    };
     mockedRun.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -176,7 +178,7 @@ describe("nlx run API route envelope", () => {
     expect(secondBody.reasonCode).toBe("SINGLE_FLIGHT");
     expect(mockedRun).toHaveBeenCalledTimes(1);
 
-    releaseFirstRun?.({
+    releaseFirstRun({
       ok: true,
       commandId: "dryRunAll",
       exitCode: 0,

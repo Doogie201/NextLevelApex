@@ -11,10 +11,11 @@ import {
 function createMemoryStorage(initial: Record<string, string> = {}): Storage {
   const data = new Map<string, string>(Object.entries(initial));
   return {
-    length: data.size,
+    get length() {
+      return data.size;
+    },
     clear() {
       data.clear();
-      this.length = 0;
     },
     getItem(key: string) {
       return data.get(key) ?? null;
@@ -24,11 +25,9 @@ function createMemoryStorage(initial: Record<string, string> = {}): Storage {
     },
     removeItem(key: string) {
       data.delete(key);
-      this.length = data.size;
     },
     setItem(key: string, value: string) {
       data.set(key, value);
-      this.length = data.size;
     },
   };
 }
