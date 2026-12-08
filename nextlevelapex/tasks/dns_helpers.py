@@ -32,6 +32,8 @@ ENGINE_TIMEOUT = 5
 PS_TIMEOUT = 4
 NETSTAT_TIMEOUT = 4
 EXPECTED_CONTEXT = "colima"  # only applies to docker
+DNSCRYPT_PROXY_ADDRESS = "127.0.0.1"
+DNSCRYPT_PROXY_PORT = 5053
 
 Cmd = list[str]
 Msgs = list[tuple[Severity, str]]
@@ -142,7 +144,9 @@ def _host_dns_process_lines() -> list[str]:
         rc, out, _ = _run(["ps", "aux"], timeout=PS_TIMEOUT)
     if rc != 0 or not out:
         return []
-    kws = ["cloudflared", "unbound", "pihole"]
+    # The canonical host-side dnscrypt-proxy and CoreDNS processes are expected.
+    # Only retired or conflicting DNS daemons belong in this conflict report.
+    kws = ["cloudflared", "unbound", "dnsmasq", "pihole-FTL"]
     lines = [ln for ln in out.splitlines() if any(k in ln for k in kws)]
     return [ln for ln in lines if "mDNSResponder" not in ln]
 
@@ -245,8 +249,73 @@ def _container_status_check(display: str, container: str) -> TaskResult:
 
 
 # -------- public helpers --------
-def cloudflared_status_check() -> TaskResult:
-    return _container_status_check("Cloudflared", "cloudflared")
+def dnscrypt_proxy_status_check() -> TaskResult:
+    """Probe the canonical encrypted host backend over both UDP and TCP."""
+
+    messages: Msgs = []
+    if not _cmd_exists("dig"):
+        messages.append(
+            (Severity.ERROR, "Cannot validate DNSCrypt Proxy because dig is unavailable.")
+        )
+        messages.append(
+            (Severity.HINT, "Install bind utilities, then rerun the DNS sanity checks.")
+        )
+        return TaskResult(
+            name="DNSCrypt Proxy (Helper)",
+            success=False,
+            changed=False,
+            messages=messages,
+        )
+
+    base = [
+        "dig",
+        "+time=2",
+        "+tries=1",
+        "+short",
+        f"@{DNSCRYPT_PROXY_ADDRESS}",
+        "-p",
+        str(DNSCRYPT_PROXY_PORT),
+        "example.com",
+    ]
+    udp_rc, udp_out, udp_err = _run(base, timeout=5)
+    tcp_rc, tcp_out, tcp_err = _run([base[0], "+tcp", *base[1:]], timeout=5)
+    udp_ok = udp_rc == 0 and bool(udp_out)
+    tcp_ok = tcp_rc == 0 and bool(tcp_out)
+
+    if udp_ok and tcp_ok:
+        messages.append(
+            (
+                Severity.INFO,
+                "DNSCrypt Proxy answered on 127.0.0.1:5053 over UDP and TCP.",
+            )
+        )
+    else:
+        failed = ", ".join(
+            protocol for protocol, healthy in (("UDP", udp_ok), ("TCP", tcp_ok)) if not healthy
+        )
+        messages.append(
+            (
+                Severity.ERROR,
+                f"DNSCrypt Proxy failed its {failed} DNS probe on 127.0.0.1:5053.",
+            )
+        )
+        details = "; ".join(value for value in (udp_err, tcp_err) if value)
+        if details:
+            messages.append((Severity.DEBUG, details))
+        messages.append(
+            (
+                Severity.HINT,
+                'Run `poetry run nlx --task "DNS Stack Setup" --no-reports` '
+                "to restore the managed encrypted backend.",
+            )
+        )
+
+    return TaskResult(
+        name="DNSCrypt Proxy (Helper)",
+        success=udp_ok and tcp_ok,
+        changed=False,
+        messages=messages,
+    )
 
 
 def pihole_status_check() -> TaskResult:
@@ -293,11 +362,13 @@ def is_container_running(container_name: str) -> bool:
 
 
 def run_all_dns_checks() -> list[TaskResult]:
-    return [dns_sanity_check(), cloudflared_status_check(), pihole_status_check()]
+    return [dns_sanity_check(), dnscrypt_proxy_status_check(), pihole_status_check()]
 
 
 # Re-export list (and test hooks!)
 __all__ = [
+    "DNSCRYPT_PROXY_ADDRESS",
+    "DNSCRYPT_PROXY_PORT",
     "EXPECTED_CONTEXT",
     "_cmd_exists",
     "_engine_context",
@@ -308,8 +379,8 @@ __all__ = [
     "_is_running",
     "_last_health_log",
     "_run",
-    "cloudflared_status_check",
     "dns_sanity_check",
+    "dnscrypt_proxy_status_check",
     "is_container_running",
     "pihole_status_check",
     "run_all_dns_checks",

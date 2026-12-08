@@ -3,13 +3,13 @@ import { buildTaskDetailsSummary } from "../taskDetailsExport";
 describe("taskDetailsExport", () => {
   it("formats task details with stable fields", () => {
     const text = buildTaskDetailsSummary({
-      taskName: "Cloudflared",
+      taskName: "DNSCrypt Proxy",
       status: "PASS",
       reason: "DoH listener healthy.",
       lastRunAt: "2026-02-21T22:00:00Z",
     });
 
-    expect(text).toContain("Task: Cloudflared");
+    expect(text).toContain("Task: DNSCrypt Proxy");
     expect(text).toContain("Status: PASS");
     expect(text).toContain("Last run: 2026-02-21T22:00:00Z");
     expect(text).toContain("Reason: DoH listener healthy.");

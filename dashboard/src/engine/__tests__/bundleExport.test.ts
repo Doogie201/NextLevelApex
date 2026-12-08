@@ -50,7 +50,7 @@ function buildPreset(): RunPreset {
     name: "Baseline",
     config: {
       commandId: "dryRunTask",
-      taskNames: ["Security", "Cloudflared"],
+      taskNames: ["Security", "DNSCrypt Proxy"],
       dryRun: true,
       toggles: { readOnly: true },
     },

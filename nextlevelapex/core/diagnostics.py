@@ -223,12 +223,12 @@ def collect_log_snippets(context: TaskContext) -> dict[str, str]:
         else:
             snippets["pihole_docker_log"] = "Pi-hole container not found or not running."
 
-    # Cloudflared host agent log (if relevant)
-    if context["config"].get("networking", {}).get("doh_method") == "host_cloudflared":
-        doh_log_path = (
-            Path.home() / "Library" / "Logs" / "NextLevelApex" / "com.nextlevelapex.doh.log"
-        )
-        snippets["cloudflared_host_log"] = _get_file_snippet(doh_log_path, tail_lines=50)
+    # Canonical encrypted DNS backend logs (if relevant).
+    if context["config"].get("networking", {}).get("doh_method") == "host_dnscrypt_proxy":
+        agent_log_path = Path.home() / "Library" / "Logs" / "com.local.doh.log"
+        proxy_log_path = Path.home() / "Library" / "Logs" / "NextLevelApex" / "dnscrypt-proxy.log"
+        snippets["dnscrypt_proxy_agent_log"] = _get_file_snippet(agent_log_path, tail_lines=50)
+        snippets["dnscrypt_proxy_log"] = _get_file_snippet(proxy_log_path, tail_lines=50)
 
     return snippets
 

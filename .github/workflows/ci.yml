@@ -1,5 +1,7 @@
 ---
 name: CI
+permissions:
+  contents: read
 'on':
   push:
     branches: [main]
@@ -8,7 +10,11 @@ name: CI
 
 jobs:
   build-test:
-    runs-on: ubuntu-latest
+    # Runtime safety tests exercise Apple ps/date/stat/lockf and system Perl.
+    runs-on: macos-26
+    env:
+      POETRY_VIRTUALENVS_IN_PROJECT: "true"
+      POETRY_VIRTUALENVS_CREATE: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -16,26 +22,27 @@ jobs:
 
     steps:
       - name: 📥 Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: 🐍 Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: 📦 Install Poetry
         run: |
-          curl -sSL https://install.python-poetry.org | python3 -
-          echo "${HOME}/.local/bin" >> $GITHUB_PATH
+          python -m venv "$RUNNER_TEMP/poetry-tool"
+          "$RUNNER_TEMP/poetry-tool/bin/python" -m pip install \
+            --disable-pip-version-check -r .github/requirements-poetry.txt
+          echo "$RUNNER_TEMP/poetry-tool/bin" >> "$GITHUB_PATH"
 
       - name: 📚 Install dependencies
         run: |
-          poetry config virtualenvs.create false
           poetry install --no-interaction --no-ansi
 
       - name: 🟢 Set up Node (dashboard checks)
         if: matrix.python-version == '3.12'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -49,6 +56,10 @@ jobs:
         if: matrix.python-version == '3.12'
         run: npm --prefix dashboard test
 
+      - name: Audit dashboard dependencies
+        if: matrix.python-version == '3.12'
+        run: npm --prefix dashboard audit --audit-level=low
+
       - name: 🧼 Dashboard lint
         if: matrix.python-version == '3.12'
         run: npm --prefix dashboard run lint
@@ -61,6 +72,9 @@ jobs:
         run: |
           poetry run nlx --help
           poetry run nlx --dry-run --no-reports --task Mise --task Security
+
+      - name: Verify generated DNS contracts
+        run: poetry run python scripts/sync_dns_contracts.py --check
 
       - name: 🧼 Lint with Ruff
         run: poetry run ruff check .
@@ -84,7 +98,7 @@ jobs:
 
       - name: Upload coverage reports to Codecov
         if: always() && matrix.python-version == '3.12'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: coverage.xml                # be explicit
           flags: py${{ matrix.python-version }}
@@ -108,7 +122,7 @@ jobs:
 
       - name: 📤 Upload coverage report
         if: github.event_name == 'push' && matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-report
           path: htmlcov/

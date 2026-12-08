@@ -5,7 +5,7 @@ NextLevelApex is a security-focused macOS setup orchestrator for running repeata
 ## Who This Is For
 
 - Developers automating macOS bootstrap and maintenance
-- Operators managing local Cloudflared/Pi-hole workflows
+- Operators managing local DNSCrypt Proxy/Pi-hole workflows
 - Teams that need repeatable CLI + API orchestration with auditability
 
 ## High-Level Architecture
@@ -23,40 +23,81 @@ NextLevelApex is a security-focused macOS setup orchestrator for running repeata
 The authoritative local-device DNS path for this Mac is:
 
 ```text
-This Mac -> 192.168.64.2 -> Pi-hole in Docker on Colima -> host.docker.internal#5053 -> host cloudflared on 127.0.0.1:5053 -> Cloudflare DoH
+macOS resolver 127.0.0.2:53
+  -> root-owned CoreDNS front door
+       -> user CoreDNS 127.0.0.1:15053
+            -> Pi-hole-only primary: 192.168.64.2:53
+                 -> host.docker.internal#5053 -> DNSCrypt Proxy 127.0.0.1:5053
+       -> direct DNSCrypt fallback 127.0.0.1:5053
+            -> pinned Cloudflare DoH servers
+       -> independent root fallback: Cloudflare DNS-over-TLS
+            -> tls://1.1.1.1, tls://1.0.0.1 with SNI cloudflare-dns.com
+
+Pi-hole also publishes the optional loopback relay at 127.0.0.1:53053.
 ```
 
 The canonical orchestrator entrypoint for that stack is the `DNS Stack Setup` task.
 
 ```bash
-poetry run nlx --task "DNS Stack Setup" --no-reports
+"$HOME/Library/Application Support/NextLevelApex/bin/nextlevelapex-dns-cutover-lease.sh" \
+  --seconds 1800 -- /opt/homebrew/bin/poetry run nlx \
+  --task "DNS Stack Setup" --no-reports
 ```
 
 Supporting assumptions encoded in the repo:
 
-- `192.168.64.2` is the canonical Colima reachable resolver IP.
+- macOS is configured exclusively for `127.0.0.2`; it is never temporarily released to DHCP or external DNS during repair.
+- A dedicated `lo0` alias and root-owned, hash-pinned CoreDNS copy serve `127.0.0.2:53`. The privileged daemon never executes a Homebrew binary or user-writable configuration.
+- The static root PF guard permits the dedicated front door and its loopback backends, permits `192.168.64.2:53` only on `bridge100`, and blocks routed plaintext DNS. It does not redirect DNS, switch modes, enable PF, or reload the main ruleset. One inert legacy `rdr-anchor` attachment may remain in `/etc/pf.conf` for compatibility, but the child NAT ruleset must be empty, so that attachment cannot redirect traffic.
+- Apple peer discovery remains outside the DNS privacy control plane: PF matches unicast DNS ports only (external port 53 and dedicated loopback backend ports 15053/5053), never Bonjour/mDNS UDP 5353 or its IPv4/IPv6 multicast groups, and the watchdogs never mutate `awdl`/`llw`/`p2p` interfaces or signal/restart Apple discovery daemons. macOS `.local` `options: mdns` resolvers remain valid and do not veto repair; a resolver bound to a VPN/tunnel interface still does.
+- Pi-hole currently retains its `dns.specialDomains.iCloudPrivateRelay=true` default, so `mask.icloud.com` and `mask-h2.icloud.com` are intentionally NXDOMAIN and iCloud Private Relay is unavailable through the filtered path. This does not block local Bonjour/Continuity, but changing it would allow an Apple encrypted path to bypass Pi-hole and therefore requires explicit user authorization.
+- A separate root-owned `com.nextlevelapex.dns-pf-enable` one-shot owner keeps a validated `pfctl -E` reference across Colima loss. It serializes acquisition with a kernel lock, records the active decimal token in root-only `/var/run/com.nextlevelapex.dns-pf.token`, and refuses ownership unless the on-disk main attachment and exact live child policy are already proven. This is required because Apple loads `/etc/pf.conf` at boot without enabling PF.
+- User CoreDNS 1.14.6 forwards only to Pi-hole at `192.168.64.2:53` over TCP. The root front door owns fallback selection, with bounded transport attempts, health checks and connection reuse.
+- The root front door advances from the high-port CoreDNS backend to direct DNSCrypt, then to fixed-IP Cloudflare DNS-over-TLS, on transport failure, SERVFAIL or rate-limit REFUSED. The final bounded stage is independent of Colima, Pi-hole, user CoreDNS, dnscrypt-proxy, and system DNS discovery; NXDOMAIN and successful block answers remain authoritative at the stage that returns them.
+- Neither CoreDNS layer caches responses. Recovery therefore returns immediately to the preferred filtered path without retaining fallback answers.
+- `192.168.64.2` is the canonical Pi-hole/Colima bridge IP; Pi-hole additionally publishes DNS over both UDP and TCP on loopback port `53053`.
 - Pi-hole runs from a pinned image reference.
-- cloudflared runs as a host LaunchAgent, not as a container.
+- DNSCrypt Proxy runs as the `com.local.doh` host LaunchAgent, not as a container.
+- CoreDNS runs as the `com.nextlevelapex.coredns` high-port host LaunchAgent. Root LaunchDaemons `com.nextlevelapex.coredns-frontdoor` and `com.nextlevelapex.lo0-alias` own the stable port-53 endpoint. The task removes the provisional `com.nextlevelapex.dns-front` label before activation to prevent duplicate frontends.
 - Pi-hole must use `host.docker.internal#5053` as its sole upstream.
 - Local Unbound is not part of the canonical single-device path and should not remain installed on this Mac.
 - Backup LaunchAgent artifacts such as `~/Library/LaunchAgents/com.local.doh.plist.bak` are non-authoritative drift and should not remain on disk.
 - Legacy Unbound-based files under `docker/unbound/` and `tests/stack-sanity.sh` are quarantined reference-only artifacts, not supported control paths for this Mac.
 
-### Fresh-Machine cloudflared Bootstrap
+The [December reliability runbook](docs/dns-reliability-2026-12-08.md) distinguishes deployed changes from prepared updates and the native candidate. After changing canonical PF/CoreDNS assets, run `poetry run python scripts/sync_dns_contracts.py --write`; CI requires `--check` to pass.
 
-The canonical `DNS Stack Setup` task now handles exact-version `cloudflared` bootstrap deliberately:
+For the existing root installation, `scripts/build_dns_reliability_bundle.py`
+freezes a reviewed update with exact preimages, external hash pins and rollback.
+The hidden `.codex-dns-root-plane-install.sh` is a historical one-time bootstrap
+snapshot with deployment-specific pins, retained for audit and regression tests;
+it is not the current maintenance entry point. Native replacement tooling under
+`scripts/native_dns/` is isolated qualification tooling and has no production
+cutover path.
 
-- If the preferred binary at `/opt/homebrew/bin/cloudflared` already matches the required version, the task reuses it.
-- If that binary is absent or version-mismatched, the task bootstraps the exact GitHub release asset for this Mac, caches the archive under `~/.cache/nextlevelapex/cloudflared/<version>/`, and installs a stable exact-version binary link at `~/.local/share/nextlevelapex/bin/cloudflared`.
-- Bootstrapped archives are verified against the official Cloudflare GitHub release metadata SHA256 for the exact asset before extraction; if that metadata is temporarily unreachable, the task falls back to the repo-pinned SHA256 for the exact required asset so a pre-seeded archive can still be verified offline. Checksum mismatch or missing checksum still fails closed.
-- The LaunchAgent is rendered against the exact binary path selected by the orchestrator, not whatever happens to be first in `PATH`.
-- If the required release cannot be obtained or verified exactly, the task fails closed and reports the exact release URL and observed version drift in task evidence.
+### Fresh-Machine DNSCrypt Proxy Bootstrap
+
+The canonical `DNS Stack Setup` task owns the host DNSCrypt Proxy deliberately:
+
+- It installs DNSCrypt Proxy with Homebrew when `/opt/homebrew/sbin/dnscrypt-proxy` is absent and fails closed on unexpected binary ownership, permissions, or version drift.
+- It renders the repository-managed configuration to `~/Library/Application Support/NextLevelApex/dnscrypt-proxy/dnscrypt-proxy.toml`.
+- The managed configuration is loopback-only, enables DoH servers only, disables query and NX logging, and uses two repository-pinned static Cloudflare DoH stamps.
+- Configuration is checked with `dnscrypt-proxy -check` before activation. Config and LaunchAgent writes are symlink-safe and atomic.
+- The task stops conflicting default Homebrew DNS proxy services, preserves the `com.local.doh` label, and verifies the loaded program and config identity in addition to DNS behavior.
+- A failed activation restores the previous managed files; the repository does not download, generate, or start Cloudflared.
+
+### CoreDNS Backends and Stable Front Door
+
+The same task installs or reuses exact CoreDNS 1.14.6, renders `~/Library/Application Support/NextLevelApex/coredns/Corefile`, and checks both the rendered configuration and loaded launchd identity. Managed config and LaunchAgent writes are atomic and symlink-safe. The privileged port-53 front door is separately installed from repository assets as root-owned immutable runtime material and is byte/hash checked before a DNS cutover.
+
+The high-port forward policy is deliberately narrow: `127.0.0.1:53053` is primary and `127.0.0.1:5053` is transport fallback. The root front door selects the high-port backend, direct DNSCrypt, then fixed-IP Cloudflare DNS-over-TLS. Because CoreDNS handles transport errors inside one `forward` block while `next SERVFAIL` advances between blocks, each earlier bounded block also lists its later encrypted stages; this is what makes connection refusal reach DoT as well as an actual SERVFAIL response. The DoT endpoints are only `tls://1.1.1.1` and `tls://1.0.0.1` with `tls_servername cloudflare-dns.com`; the root front door never forwards plaintext DNS upstream. Neither CoreDNS layer caches responses.
 
 Recovery guidance:
 
-- If `192.168.64.2` is down when you run `DNS Stack Setup`, the task temporarily clears manual macOS DNS back to DHCP/defaults, repairs the canonical stack, then restores `192.168.64.2` only after direct validation passes.
-- Re-run `poetry run nlx --task "DNS Stack Setup" --no-reports` after network/package issues are fixed.
-- If GitHub release download is blocked, place the exact required release where the task expects it or install that exact version at `/opt/homebrew/bin/cloudflared`. A pre-seeded archive for the required asset can still be verified offline against the repo-pinned SHA256 for that exact release.
+- If Colima or Pi-hole is down, CoreDNS continues through the already-local encrypted DNSCrypt fallback while the task repairs the primary path. If the entire user-level CoreDNS, Pi-hole, and dnscrypt-proxy plane is unavailable, the root front door preserves AI-capable internet access through its independent DoT stage. Both are privacy-preserving fallback modes, not DNS privacy degradation.
+- The task never clears manual macOS DNS to DHCP/defaults. Final validation maps the active IPv4 default-route interface to its enabled macOS network service and requires that exact service to use only `127.0.0.2`; the root front door, CoreDNS backend, and DNSCrypt must answer over UDP and TCP, Pi-hole must answer directly on loopback when available, and both direct system-endpoint and macOS resolver API queries must succeed.
+- On a fresh machine, install the repository root front-door/alias assets, static PF guard, and separate PF enable-token owner first. `DNS Stack Setup` refuses to change macOS DNS until the exact root-owned files, loaded daemon identities, validated live PF ownership token, `127.0.0.2` alias, direct UDP/TCP endpoint, encrypted fallback, and fail-closed PF policy are proven; it cannot strand the host on an unproven privileged path.
+- Re-run the bounded cutover command shown above after network/package issues are fixed. A real `DNS Stack Setup` run refuses to mutate outside that live, inherited lease.
+- If Homebrew cannot install the required DNSCrypt Proxy version, restore package availability first; the task will not substitute another DNS daemon.
 - Do not use `docker/orchestrate.sh`, `docker/unbound/`, or `tests/stack-sanity.sh` to recover the canonical single-device stack. Those paths are legacy reference material only.
 
 `DNS Stack Sanity Check` also audits:

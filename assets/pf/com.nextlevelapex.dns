@@ -1,0 +1,18 @@
+# NextLevelApex DNS egress policy.
+#
+# 127.0.0.2:53 is the dedicated, root-owned CoreDNS front door. The two
+# 127.0.0.1 listeners are its unprivileged primary and encrypted fallback
+# transports. There is deliberately no rdr rule: mDNSResponder owns the
+# wildcard loopback port on this host, so redirecting 127.0.0.1:53 is not a
+# reliable resolver design.
+#
+# Stateless DNS passes avoid unnecessary state allocation on these paths.
+# PF's cumulative 'memory' drops do not establish which flows failed or prove
+# that the 2026-12-08 outage exhausted its state table. Other PF rules or NAT
+# may still create state; the plaintext block policy below is unchanged.
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.2 port 53 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 15053 no state
+pass quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 5053 no state
+pass out quick on bridge100 inet proto { tcp udp } from any to 192.168.64.2 port 53 no state
+block return out quick on ! lo0 inet proto { tcp udp } from any to any port 53
+block return out quick on ! lo0 inet6 proto { tcp udp } from any to any port 53

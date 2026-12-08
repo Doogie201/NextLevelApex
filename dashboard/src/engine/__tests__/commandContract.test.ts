@@ -30,8 +30,8 @@ describe("command contract", () => {
   });
 
   it("rejects unsafe task names", () => {
-    expect(validateTaskNameInput("Cloudflared")).toBe("Cloudflared");
-    expect(() => validateTaskNameInput("-Cloudflared")).toThrow(CommandContractError);
+    expect(validateTaskNameInput("DNSCrypt Proxy")).toBe("DNSCrypt Proxy");
+    expect(() => validateTaskNameInput("-DNSCrypt Proxy")).toThrow(CommandContractError);
     expect(() => validateTaskNameInput("Cloud;flared")).toThrow(CommandContractError);
   });
 });

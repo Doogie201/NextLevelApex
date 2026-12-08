@@ -68,9 +68,9 @@ describe("presetsStore", () => {
   it("creates deterministic ids and parses task input", () => {
     const id = createPresetId("My Security Dry Run", "2026-02-21T23:31:05.000Z");
     expect(id).toBe("my-security-dry-run-20260221233105000");
-    expect(parsePresetTaskInput(" Security,Cloudflared, Security , DNS Stack Sanity Check ")).toEqual([
-      "Cloudflared",
+    expect(parsePresetTaskInput(" Security,DNSCrypt Proxy, Security , DNS Stack Sanity Check ")).toEqual([
       "DNS Stack Sanity Check",
+      "DNSCrypt Proxy",
       "Security",
     ]);
   });

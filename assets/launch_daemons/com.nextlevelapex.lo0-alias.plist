@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nextlevelapex.lo0-alias</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/sbin/ifconfig lo0 | /usr/bin/grep -q &quot;inet 127.0.0.2 &quot; || /sbin/ifconfig lo0 alias 127.0.0.2 up</string>
+    </array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>300</integer>
+	<key>StandardOutPath</key>
+    <string>/Library/Logs/NextLevelApex/lo0-alias.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/NextLevelApex/lo0-alias.log</string>
+</dict>
+</plist>

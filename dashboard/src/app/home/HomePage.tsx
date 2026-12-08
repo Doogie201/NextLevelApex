@@ -3833,8 +3833,16 @@ export default function Home() {
                       <strong>{diagnoseSummary.pihole}</strong>
                     </div>
                     <div className="diagnose-tile">
-                      <span>Cloudflared</span>
-                      <strong>{diagnoseSummary.cloudflared}</strong>
+                      <span>CoreDNS failover front</span>
+                      <strong>{diagnoseSummary.coredns}</strong>
+                    </div>
+                    <div className="diagnose-tile">
+                      <span>DNSCrypt Proxy</span>
+                      <strong>{diagnoseSummary.dnscryptProxy}</strong>
+                    </div>
+                    <div className="diagnose-tile">
+                      <span>Independent root DoT</span>
+                      <strong>{diagnoseSummary.rootDot}</strong>
                     </div>
                     <div className="diagnose-tile">
                       <span>Pi-hole Upstream</span>

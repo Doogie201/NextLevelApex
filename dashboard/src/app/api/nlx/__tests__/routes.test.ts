@@ -36,15 +36,17 @@ describe("nlx run API route envelope", () => {
       timedOut: false,
       errorType: "none",
       stdout:
-        'DNS_MODE=local-private RESOLVER=192.168.64.2 PIHOLE=running PIHOLE_UPSTREAM=host.docker.internal#5053 CLOUDFLARED=ok PLAINTEXT_DNS=no NOTES="ok"',
+        'DNS_MODE=local-private RESOLVER=127.0.0.2 PIHOLE=reachable PIHOLE_UPSTREAM=host.docker.internal#5053 COREDNS=ok DNSCRYPT_PROXY=ok ROOT_DOT=standby PLAINTEXT_DNS=no NOTES="ok"',
       stderr: "",
       diagnose: {
         summary: {
           dnsMode: "local-private",
-          resolver: "192.168.64.2",
-          pihole: "running",
+          resolver: "127.0.0.2",
+          pihole: "reachable",
           piholeUpstream: "host.docker.internal#5053",
-          cloudflared: "ok",
+          coredns: "ok",
+          dnscryptProxy: "ok",
+          rootDot: "standby",
           plaintextDns: "no",
           notes: "ok",
         },
@@ -143,7 +145,9 @@ describe("nlx run API route envelope", () => {
   });
 
   it("returns SINGLE_FLIGHT envelope for concurrent runs and does not execute second command", async () => {
-    let releaseFirstRun: ((value: Awaited<ReturnType<typeof runAllowlistedNlxCommand>>) => void) | null = null;
+    let releaseFirstRun: (value: Awaited<ReturnType<typeof runAllowlistedNlxCommand>>) => void = () => {
+      throw new Error("The first command has not started");
+    };
     mockedRun.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -174,7 +178,7 @@ describe("nlx run API route envelope", () => {
     expect(secondBody.reasonCode).toBe("SINGLE_FLIGHT");
     expect(mockedRun).toHaveBeenCalledTimes(1);
 
-    releaseFirstRun?.({
+    releaseFirstRun({
       ok: true,
       commandId: "dryRunAll",
       exitCode: 0,

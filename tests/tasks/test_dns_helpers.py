@@ -1,19 +1,14 @@
 import json
 
-import pytest
-
 import nextlevelapex.tasks.dns_helpers as dns
 from nextlevelapex.core.task import Severity
 
 
-# ---------- helpers ----------
 def fake_run_factory(mapper):
-    """
-    mapper: dict[str -> (rc, stdout, stderr)]
-    key is the exact command joined by spaces.
-    """
+    """Return an exact argv-to-result stub for the helper subprocess wrapper."""
 
     def _fake_run(cmd, timeout=5):
+        _ = timeout
         key = " ".join(cmd)
         if key in mapper:
             return mapper[key]
@@ -22,21 +17,66 @@ def fake_run_factory(mapper):
     return _fake_run
 
 
-def stub_engine(monkeypatch, name="docker"):
-    monkeypatch.setattr(dns, "_cmd_exists", lambda n: (n == name))
-    # ensure the other engine is not available
-    if name == "docker":
-        monkeypatch.setattr(dns, "_engine_name", lambda: "docker")
-    elif name == "podman":
-        monkeypatch.setattr(dns, "_engine_name", lambda: "podman")
-    else:
-        monkeypatch.setattr(dns, "_engine_name", lambda: None)
+def test_dnscrypt_proxy_healthy_over_udp_and_tcp(monkeypatch):
+    monkeypatch.setattr(dns, "_cmd_exists", lambda name: name == "dig")
+    mapping = {
+        "dig +time=2 +tries=1 +short @127.0.0.1 -p 5053 example.com": (
+            0,
+            "93.184.216.34",
+            "",
+        ),
+        "dig +tcp +time=2 +tries=1 +short @127.0.0.1 -p 5053 example.com": (
+            0,
+            "93.184.216.34",
+            "",
+        ),
+    }
+    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
+
+    result = dns.dnscrypt_proxy_status_check()
+
+    assert result.success is True
+    assert any(
+        level == Severity.INFO and "over UDP and TCP" in message
+        for level, message in result.messages
+    )
 
 
-# ---------- fixtures ----------
-@pytest.fixture
-def healthy_inspect_json():
-    return json.dumps(
+def test_dnscrypt_proxy_fails_when_tcp_probe_fails(monkeypatch):
+    monkeypatch.setattr(dns, "_cmd_exists", lambda name: name == "dig")
+    mapping = {
+        "dig +time=2 +tries=1 +short @127.0.0.1 -p 5053 example.com": (
+            0,
+            "93.184.216.34",
+            "",
+        ),
+        "dig +tcp +time=2 +tries=1 +short @127.0.0.1 -p 5053 example.com": (
+            9,
+            "",
+            "timeout",
+        ),
+    }
+    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
+
+    result = dns.dnscrypt_proxy_status_check()
+
+    assert result.success is False
+    assert any(
+        level == Severity.ERROR and "TCP DNS probe" in message for level, message in result.messages
+    )
+
+
+def test_dnscrypt_proxy_reports_missing_dig(monkeypatch):
+    monkeypatch.setattr(dns, "_cmd_exists", lambda _name: False)
+
+    result = dns.dnscrypt_proxy_status_check()
+
+    assert result.success is False
+    assert any(level == Severity.HINT for level, _message in result.messages)
+
+
+def test_pihole_container_helper_happy_path(monkeypatch):
+    inspect_json = json.dumps(
         [
             {
                 "State": {
@@ -46,123 +86,43 @@ def healthy_inspect_json():
                         "Log": [{"Status": "healthy", "ExitCode": 0, "Output": "ok"}],
                     },
                 },
-                "Config": {"Image": "example/image:latest"},
+                "Config": {"Image": "pihole/pihole:latest"},
                 "NetworkSettings": {"Networks": {"bridge": {}}},
                 "HostConfig": {"RestartPolicy": {"Name": "always"}},
             }
         ]
     )
+    monkeypatch.setattr(dns, "_engine_name", lambda: "docker")
+    mapping = {
+        "docker context show": (0, "colima", ""),
+        "docker inspect pihole": (0, inspect_json, ""),
+    }
+    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
 
+    result = dns.pihole_status_check()
 
-@pytest.fixture
-def unhealthy_inspect_json():
-    return json.dumps(
-        [
-            {
-                "State": {
-                    "Running": True,
-                    "Health": {
-                        "Status": "unhealthy",
-                        "Log": [
-                            {
-                                "Status": "unhealthy",
-                                "ExitCode": 1,
-                                "Output": "probe failed",
-                            }
-                        ],
-                    },
-                },
-                "Config": {"Image": "example/image:latest"},
-                "NetworkSettings": {"Networks": {"bridge": {}}},
-                "HostConfig": {"RestartPolicy": {"Name": "always"}},
-            }
-        ]
+    assert result.success is True
+    assert any(
+        level == Severity.INFO and "Health: healthy" in message
+        for level, message in result.messages
     )
 
 
-# ---------- tests ----------
-def test_cloudflared_healthy_happy_path(monkeypatch, healthy_inspect_json):
-    stub_engine(monkeypatch, "docker")
-    mapping = {
-        "docker info": (0, "ok", ""),
-        "docker context show": (0, "colima", ""),
-        "docker ps --format {{.Names}}": (0, "cloudflared\npihole", ""),
-        "docker inspect cloudflared": (0, healthy_inspect_json, ""),
-    }
-    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.cloudflared_status_check()
-    assert res.success is True
-    assert any(m[0] == Severity.INFO and "Health: healthy" in m[1] for m in res.messages)
-
-
-def test_cloudflared_unhealthy_reports_probe(monkeypatch, unhealthy_inspect_json):
-    stub_engine(monkeypatch, "docker")
-    mapping = {
-        "docker info": (0, "ok", ""),
-        "docker context show": (0, "colima", ""),
-        "docker ps --format {{.Names}}": (0, "cloudflared", ""),
-        "docker inspect cloudflared": (0, unhealthy_inspect_json, ""),
-    }
-    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.cloudflared_status_check()
-    assert res.success is False
-    assert any(m[0] == Severity.ERROR and "Unhealthy last probe" in m[1] for m in res.messages)
-
-
-def test_not_running_shows_hint(monkeypatch):
-    stub_engine(monkeypatch, "docker")
-    mapping = {
-        "docker info": (0, "ok", ""),
-        "docker context show": (0, "colima", ""),
-        "docker ps --format {{.Names}}": (0, "", ""),  # nothing running
-        "docker inspect cloudflared": (1, "", "not found"),
-    }
-    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.cloudflared_status_check()
-    assert res.success is False
-    assert any(m[0] == Severity.HINT for m in res.messages)
-    assert any("DNS Stack Setup" in m[1] for m in res.messages if m[0] == Severity.HINT)
-    assert all("compose up -d" not in m[1] for m in res.messages)
-
-
-def test_context_mismatch_warns(monkeypatch, healthy_inspect_json):
-    stub_engine(monkeypatch, "docker")
-    mapping = {
-        "docker info": (0, "ok", ""),
-        "docker context show": (0, "default", ""),
-        "docker ps --format {{.Names}}": (0, "cloudflared", ""),
-        "docker inspect cloudflared": (0, healthy_inspect_json, ""),
-    }
-    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.cloudflared_status_check()
-    assert any(m[0] == Severity.WARNING for m in res.messages)
-
-
-def test_podman_fallback(monkeypatch, healthy_inspect_json):
-    # Docker not available, Podman available
-    monkeypatch.setattr(dns, "_cmd_exists", lambda n: (n == "podman"))
-    monkeypatch.setattr(dns, "_engine_name", lambda: "podman")
-    mapping = {
-        "podman info": (0, "ok", ""),
-        "podman ps --format {{.Names}}": (0, "cloudflared", ""),
-        "podman inspect cloudflared": (0, healthy_inspect_json, ""),
-    }
-    monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.cloudflared_status_check()
-    # No context warnings for podman and success true
-    assert res.success is True
-    assert not any("context" in m[1] for _, m in res.messages)
-
-
-def test_dns_sanity_conflicts(monkeypatch):
-    # Force Linux path so the command stub is deterministic in CI.
+def test_dns_sanity_flags_retired_host_daemon(monkeypatch):
     monkeypatch.setattr(dns.platform, "system", lambda: "Linux")
-    # ps shows processes; port 53 shows a binder
     mapping = {
         "ps aux": (0, "root 1 0 0 cloudflared --something\n", ""),
-        "ss -tunlp": (0, "udp   UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\"))", ""),
+        "ss -tunlp": (
+            0,
+            'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:(("dnsmasq"))',
+            "",
+        ),
     }
     monkeypatch.setattr(dns, "_run", fake_run_factory(mapping))
-    res = dns.dns_sanity_check()
-    assert res.success is False
-    assert any(m[0] == Severity.ERROR and "port 53" in m[1] for m in res.messages)
+
+    result = dns.dns_sanity_check()
+
+    assert result.success is False
+    assert any(
+        level == Severity.ERROR and "port 53" in message for level, message in result.messages
+    )

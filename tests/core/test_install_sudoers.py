@@ -68,8 +68,14 @@ def test_sudoers_rule_render_is_stable_and_single_line():
     expected = (
         "alice ALL=(root) NOPASSWD: "
         "/usr/libexec/ApplicationFirewall/socketfilterfw --setstealthmode on, "
-        "/usr/sbin/networksetup -setdnsservers My\\ Wi-Fi 127.0.0.1, "
-        "/usr/sbin/networksetup -setdnsservers My\\ Wi-Fi Empty\n"
+        "/usr/sbin/networksetup -setdnsservers My\\ Wi-Fi 127.0.0.2, "
+        "/usr/sbin/networksetup -setdnsservers My\\ Wi-Fi 192.168.64.2, "
+        "/usr/sbin/networksetup -setdnsservers My\\ Wi-Fi Empty, "
+        "/sbin/pfctl -s info, /sbin/pfctl -sn, /sbin/pfctl -sr, "
+        "/sbin/pfctl -a com.nextlevelapex.dns -sn, "
+        "/sbin/pfctl -a com.nextlevelapex.dns -sr, "
+        "/sbin/pfctl -s References, "
+        "/bin/cat /var/run/com.nextlevelapex.dns-pf.token\n"
     )
     assert rendered == expected
     assert rendered.endswith("\n")

@@ -3,7 +3,9 @@ export interface DiagnoseSummary {
   resolver: string;
   pihole: string;
   piholeUpstream: string;
-  cloudflared: string;
+  coredns: string;
+  dnscryptProxy: string;
+  rootDot: string;
   plaintextDns: string;
   notes: string;
 }
@@ -15,7 +17,6 @@ const REQUIRED_KEYS = [
   "RESOLVER",
   "PIHOLE",
   "PIHOLE_UPSTREAM",
-  "CLOUDFLARED",
   "PLAINTEXT_DNS",
   "NOTES",
 ] as const;
@@ -51,34 +52,69 @@ export function parseDiagnoseLine(line: string): DiagnoseSummary {
     }
   }
 
+  const dnscryptProxy = parsed.DNSCRYPT_PROXY ?? parsed.CLOUDFLARED;
+  if (dnscryptProxy === undefined) {
+    throw new Error("Missing diagnose field: DNSCRYPT_PROXY");
+  }
+
+  const legacyCloudflaredRecord =
+    parsed.DNSCRYPT_PROXY === undefined && parsed.CLOUDFLARED !== undefined;
+  if (!legacyCloudflaredRecord && parsed.COREDNS === undefined) {
+    throw new Error("Missing diagnose field: COREDNS");
+  }
+
   return {
     dnsMode: parsed.DNS_MODE!,
     resolver: parsed.RESOLVER!,
     pihole: parsed.PIHOLE!,
     piholeUpstream: parsed.PIHOLE_UPSTREAM!,
-    cloudflared: parsed.CLOUDFLARED!,
+    coredns: legacyCloudflaredRecord ? "legacy-unknown" : parsed.COREDNS!,
+    dnscryptProxy,
+    rootDot: parsed.ROOT_DOT ?? "legacy-unproven",
     plaintextDns: parsed.PLAINTEXT_DNS!,
     notes: parsed.NOTES!,
   };
 }
 
-function isPrivateResolver(ip: string): boolean {
-  return /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
-}
-
 export function classifyDiagnose(summary: DiagnoseSummary): HealthBadge {
-  const modeIsExpected = summary.dnsMode === "local-private" || summary.dnsMode === "vpn-authoritative";
-  const resolverIsExpected = isPrivateResolver(summary.resolver);
+  const notes = new Set(summary.notes.split(";").filter(Boolean));
+  const localPrivateMode = summary.dnsMode === "local-private";
+  const encryptedFallbackMode = summary.dnsMode === "encrypted-fallback";
+  const vpnMode = summary.dnsMode === "vpn-authoritative";
+  const resolverIsExpected = localPrivateMode || encryptedFallbackMode
+    ? summary.resolver === "127.0.0.2"
+    : vpnMode && summary.resolver !== "unknown";
+
+  if (notes.has("plaintext-upstream")) {
+    return "BROKEN";
+  }
 
   if (
-    modeIsExpected &&
+    localPrivateMode &&
     resolverIsExpected &&
-    summary.pihole === "running" &&
-    summary.cloudflared === "ok" &&
+    summary.coredns === "ok" &&
+    summary.dnscryptProxy === "ok" &&
+    (summary.rootDot === "standby" || summary.rootDot === "ok") &&
+    summary.pihole === "reachable" &&
     summary.plaintextDns === "no"
   ) {
     return "OK";
   }
 
-  return "DEGRADED";
+  if (vpnMode && resolverIsExpected && summary.plaintextDns !== "yes") {
+    return "DEGRADED";
+  }
+
+  if (!encryptedFallbackMode || !resolverIsExpected || summary.plaintextDns !== "no") {
+    return "BROKEN";
+  }
+
+  if (
+    (summary.dnscryptProxy === "ok" && summary.rootDot === "standby") ||
+    summary.rootDot === "ok"
+  ) {
+    return "DEGRADED";
+  }
+
+  return "BROKEN";
 }

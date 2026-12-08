@@ -50,3 +50,18 @@ Read-only mode is enabled by default.
 ```bash
 npm --prefix dashboard test
 ```
+
+## Dependency verification
+
+The December 8, 2026 security update pins Next.js 16.5.1 and Vitest 4.1.12.
+The existing ESLint preset 16.1.6 and Hooks plugin 7.0.1 remain explicit pins,
+preserving the current lint policy during this security update. Moving to the
+newer compiler lint policy requires a separate review of dashboard state effects.
+Their transitive dependencies were refreshed and `npm audit` reports zero known
+advisories as of that date. This is an advisory database result, not a security
+certification.
+
+Use `npm ci`, `npm audit --audit-level=low`, `npm test`, `npm run lint`, and
+`npm run build` to reproduce the checks. CI audits the dashboard and Dependabot
+checks its dependencies weekly. Vitest globals are explicitly typed, and the
+test configuration uses the ESM `.mts` extension.

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nextlevelapex.dns-pf</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/NextLevelApex/bin/dns-pf-ensure.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/etc/pf.conf</string>
+        <string>/etc/pf.anchors/com.nextlevelapex.dns</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/NextLevelApex/dns-pf.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/NextLevelApex/dns-pf.log</string>
+</dict>
+</plist>

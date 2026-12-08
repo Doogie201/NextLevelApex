@@ -5,7 +5,9 @@ export interface DiagnoseSummary {
   resolver: string;
   pihole: string;
   piholeUpstream: string;
-  cloudflared: string;
+  coredns: string;
+  dnscryptProxy: string;
+  rootDot: string;
   plaintextDns: string;
   notes: string;
 }

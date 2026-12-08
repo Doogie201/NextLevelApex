@@ -1,0 +1,21 @@
+# NextLevelApex managed Pi-hole-only user front.
+#
+# This service preserves Pi-hole responses without adding another fallback
+# chain. The root-owned 127.0.0.2 front door owns DNSCrypt and fixed-IP DoT
+# recovery, including Pi-hole rate-limit REFUSED responses. TCP and connection
+# reuse reduce local UDP pressure and connection churn.
+# PF is a static no-rdr layer; it never redirects or switches this front.
+.:{{ LISTEN_PORT }} {
+    bind {{ LISTEN_ADDRESS }}
+    errors
+    forward . {{ PIHOLE_UPSTREAM }} {
+        policy sequential
+        force_tcp
+        max_fails 1
+        health_check 1s
+        failfast_all_unhealthy_upstreams
+        max_connect_attempts 1
+        read_timeout 1s
+        expire 10s
+    }
+}

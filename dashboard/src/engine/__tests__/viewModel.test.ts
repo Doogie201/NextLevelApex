@@ -20,10 +20,12 @@ function baseResponse(overrides: Partial<CommandResponse>): CommandResponse {
     diagnose: {
       summary: {
         dnsMode: "local-private",
-        resolver: "192.168.64.2",
-        pihole: "running",
+        resolver: "127.0.0.2",
+        pihole: "reachable",
         piholeUpstream: "host.docker.internal#5053",
-        cloudflared: "ok",
+        coredns: "ok",
+        dnscryptProxy: "ok",
+        rootDot: "standby",
         plaintextDns: "no",
         notes: "ok",
       },
@@ -89,17 +91,17 @@ describe("view model helpers", () => {
   it("groups mixed task lines by severity and task deterministically", () => {
     const grouped = groupTaskResults([
       { taskName: "Mise", status: "PASS", reason: "ok" },
-      { taskName: "Cloudflared", status: "FAIL", reason: "timeout" },
-      { taskName: "Cloudflared", status: "WARN", reason: "slow" },
+      { taskName: "DNSCrypt Proxy", status: "FAIL", reason: "timeout" },
+      { taskName: "DNSCrypt Proxy", status: "WARN", reason: "slow" },
       { taskName: "DNS Stack Sanity Check", status: "WARN", reason: "degraded" },
     ]);
 
     expect(grouped.bySeverity.map((entry) => entry.severity)).toEqual(["FAIL", "WARN", "PASS"]);
     expect(grouped.byTask.map((entry) => entry.taskName)).toEqual([
-      "Cloudflared",
       "DNS Stack Sanity Check",
+      "DNSCrypt Proxy",
       "Mise",
     ]);
-    expect(grouped.byTask[0]?.items.map((item) => item.status)).toEqual(["FAIL", "WARN"]);
+    expect(grouped.byTask[1]?.items.map((item) => item.status)).toEqual(["FAIL", "WARN"]);
   });
 });

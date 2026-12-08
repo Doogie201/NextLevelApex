@@ -56,7 +56,8 @@ export async function runCommandArgv(
       });
     };
 
-    const child = spawn(argv[0] ?? "", argv.slice(1), {
+    // NLX is an external, allowlisted local executable, not a bundled asset.
+    const child = spawn(/* turbopackIgnore: true */ argv[0] ?? "", argv.slice(1), {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, PATH: process.env.PATH ?? "" },
