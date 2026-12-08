@@ -33,6 +33,16 @@ def load_updater() -> Any:
     return module
 
 
+def load_activation() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        'dns_activation_builder', ROOT / 'scripts/apply_dns_reliability.py'
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build(output: Path) -> dict[str, Any]:
     if os.geteuid() == 0:
         raise ValueError('Build as the owning user, not root')
@@ -40,6 +50,9 @@ def build(output: Path) -> dict[str, Any]:
         [sys.executable, str(ROOT / 'scripts/sync_dns_contracts.py'), '--check'], check=True
     )
     updater = load_updater()
+    activation = load_activation()
+    if activation.PYTHON != updater.PYTHON:
+        raise ValueError('Coordinator and root updater require different interpreters')
     output = output.absolute()
     if output.exists() or output.is_symlink():
         raise ValueError('Refusing to replace an existing bundle')
@@ -89,53 +102,14 @@ def build(output: Path) -> dict[str, Any]:
 
     settings, _ = runtime.load_dns_settings({})
     (output / 'Corefile-user').write_text(runtime.render_coredns_config(settings))
-    program_hash = manifest['installer_sha256']
-    bootstrap = f'''set -eu
-PATH=/usr/bin:/bin:/usr/sbin:/sbin
-export PATH
-unset ENV BASH_ENV CDPATH PERL5LIB PERL5OPT PYTHONPATH PYTHONHOME
-bundle=$1
-mode=$2
-private=$(/usr/bin/mktemp -d /private/var/run/nla-dns-installer.XXXXXXXX)
-trap '/bin/rm -rf "$private"' EXIT HUP INT TERM
-/usr/bin/install -o root -g wheel -m 700 "$bundle/apply_dns_root_update.py" "$private/apply.py"
-actual=$(/usr/bin/shasum -a 256 "$private/apply.py" | /usr/bin/awk '{{print $1}}')
-[ "$actual" = "{program_hash}" ] || {{ echo 'Installer hash mismatch' >&2; exit 73; }}
-case "$mode" in
-apply) {shlex.quote(updater.PYTHON)} -I -S "$private/apply.py" --bundle "$bundle" --manifest-sha256 {manifest_hash} ;;
-rollback) {shlex.quote(updater.PYTHON)} -I -S "$private/apply.py" --rollback-backup "$3" --manifest-sha256 {manifest_hash} ;;
-*) exit 64 ;;
-esac
-'''
-    root_argv = [
-        '/usr/bin/sudo',
-        '/bin/sh',
-        '-c',
-        bootstrap,
-        'nla-dns-root-update',
-        str(output),
-        'apply',
-    ]
     home = Path.home()
-    user_bin = home / 'Library/Application Support/NextLevelApex/bin'
-    user_files = [
-        user_bin / name
-        for name in (
-            'dns-stack-healthcheck.sh',
-            'dns-stack-selfheal.sh',
-            'nextlevelapex-dns-cutover-lease.sh',
-            'nextlevelapex-dns-process-supervisor.sh',
-        )
-    ]
-    user_files += [
-        home / 'Library/LaunchAgents' / (label + '.plist')
-        for label in ('com.nextlevelapex.dns-health', 'com.nextlevelapex.dns-selfheal')
-    ]
-    user_files.append(settings.coredns_config_path)
+    user_files = sorted(activation.user_targets(home))
+    if settings.coredns_config_path not in user_files:
+        raise ValueError('Rendered Corefile target is outside the fixed activation scope')
     plan = {
-        'root_argv': root_argv,
         'manifest_sha256': manifest_hash,
-        'user_preimages': {str(path): digest(path) for path in user_files},
+        'installer_sha256': manifest['installer_sha256'],
+        'user_preimages': {str(path): activation.digest(path) for path in user_files},
         'bundle_hashes': {
             str(path.relative_to(output)): digest(path)
             for path in output.rglob('*')
@@ -143,19 +117,34 @@ esac
         },
     }
     (output / 'user-plan.json').write_text(json.dumps(plan, indent=2) + '\n')
+    plan_hash = digest(output / 'user-plan.json')
+    coordinator_hash = digest(output / 'apply_dns_reliability.py')
     launcher = (
         '#!/bin/sh\nset -eu\nexec '
-        + shlex.quote(sys.executable)
-        + ' '
-        + shlex.quote(str(output / 'apply_dns_reliability.py'))
-        + ' --bundle '
-        + shlex.quote(str(output))
+        + shlex.join(
+            [
+                updater.PYTHON,
+                '-I',
+                '-S',
+                '-c',
+                activation.COORDINATOR_LOADER,
+                str(output / 'apply_dns_reliability.py'),
+                coordinator_hash,
+                '--bundle',
+                str(output),
+                '--plan-sha256',
+                plan_hash,
+            ]
+        )
         + '\n'
     )
     (output / 'Apply DNS Reliability.command').write_text(launcher)
     (output / 'Apply DNS Reliability.command').chmod(0o700)
     print('Prepared bundle: ' + str(output))
     print('Manifest SHA256: ' + manifest_hash)
+    print('Plan SHA256: ' + plan_hash)
+    print('Coordinator SHA256: ' + coordinator_hash)
+    print('Launcher SHA256: ' + digest(output / 'Apply DNS Reliability.command'))
     return plan
 
 

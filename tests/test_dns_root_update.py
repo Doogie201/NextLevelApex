@@ -21,6 +21,17 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def expanded_pf_policy() -> list[str]:
+    return [
+        line.replace("{ tcp udp }", protocol).replace("port ", "port = ")
+        for line in updater.PF_POLICY.splitlines()
+        for protocol in ("tcp", "udp")
+    ]
+
+
+MAIN_FILTER_RULES = f'anchor "{updater.ANCHOR}" all\nanchor "com.apple/*" all\n'
+
+
 def manifest_fixture() -> tuple[dict, dict[str, bytes], dict[str, bytes]]:
     policy = updater.PF_POLICY.encode()
     before = {
@@ -81,11 +92,7 @@ def transaction(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(updater, "BINARY_SHA256", digest(b"binary"))
     monkeypatch.setattr(updater.time, "sleep", lambda _: None)
     calls = []
-    expanded = "\n".join(
-        line.replace("{ tcp udp }", protocol).replace("port ", "port = ")
-        for line in updater.PF_POLICY.splitlines()
-        for protocol in ("tcp", "udp")
-    )
+    expanded = "\n".join(expanded_pf_policy())
 
     def runner(args, timeout=15):
         calls.append(args)
@@ -93,6 +100,8 @@ def transaction(tmp_path: Path, monkeypatch):
             return "Status: Enabled\nmemory 1030\n"
         if args[:3] == ["/sbin/pfctl", "-s", "References"]:
             return "Token: 1234\n"
+        if args == ["/sbin/pfctl", "-sr"]:
+            return MAIN_FILTER_RULES
         if "-vnf" in args or "-sr" in args:
             return expanded
         if args[0] == "/usr/bin/dig":
@@ -136,6 +145,50 @@ def test_success_changes_only_allowlisted_files_and_preserves_pf_owner(transacti
     assert not any(arg in ("-E", "-d", "-X") for cmd in calls for arg in cmd)
     assert not any(cmd[:3] == ["/sbin/pfctl", "-f", "/etc/pf.conf"] for cmd in calls)
     assert update.path(updater.TOKEN).read_bytes() == b"1234\n"
+
+
+def test_durable_recovery_receipt_precedes_first_live_write(transaction, capsys):
+    update, before, _, _ = transaction
+    original = update.atomic_write
+    observed = False
+
+    def inspect(path, data, mode):
+        nonlocal observed
+        if not observed and path == update.path(updater.TARGETS["pf_guard"][0]):
+            observed = True
+            assert update.backup is not None
+            assert f"PREPARED backup={update.backup}\n" in capsys.readouterr().out
+            journal = json.loads((update.backup / "journal.json").read_text())
+            assert journal["status"] == "applying"
+            for key, (_, _, asset) in updater.TARGETS.items():
+                assert (update.backup / ("before-" + asset)).read_bytes() == before[key]
+        return original(path, data, mode)
+
+    update.atomic_write = inspect
+    update.apply()
+    assert observed
+
+
+def test_interrupted_transaction_grants_rollback_its_own_deadline(transaction):
+    update, before, _, _ = transaction
+    original = update.atomic_write
+    interrupted = False
+    resets = []
+    update.reset_rollback_deadline = lambda: resets.append("rollback deadline")
+
+    def inject(path, data, mode):
+        nonlocal interrupted
+        if not interrupted and path == update.path(updater.TARGETS["frontdoor"][0]):
+            interrupted = True
+            raise InterruptedError("transaction deadline")
+        return original(path, data, mode)
+
+    update.atomic_write = inject
+    with pytest.raises(InterruptedError, match="transaction deadline"):
+        update.apply()
+    assert resets == ["rollback deadline"]
+    assert_preimage(update, before)
+    assert json.loads((update.backup / "journal.json").read_text())["status"] == "rolled_back"
 
 
 @pytest.mark.parametrize("failed_key", list(updater.TARGETS))
@@ -243,3 +296,122 @@ def test_stored_backup_restores_exact_preimage_and_rejects_wrong_installer(trans
 def test_rollback_path_cannot_escape_root_private_backup_set():
     with pytest.raises(updater.Refused, match="canonical root-private backup"):
         updater.restore_backup("/tmp/attacker", "0" * 64, b"installer")
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        "",
+        'anchor "com.apple/*" all\n',
+        f'anchor "com.apple/*" all\nanchor "{updater.ANCHOR}" all\n',
+        MAIN_FILTER_RULES + f'anchor "{updater.ANCHOR}" all\n',
+        f'anchor "{updater.ANCHOR}" on en0 all\nanchor "com.apple/*" all\n',
+        f'anchor "{updater.ANCHOR}" all\n',
+        MAIN_FILTER_RULES + f'anchor "{updater.ANCHOR}-unexpected" all\n',
+        'pass out quick all\n' + MAIN_FILTER_RULES,
+    ],
+)
+def test_preflight_refuses_detached_duplicate_conditional_or_late_parent_hook(transaction, rules):
+    update, _, _, calls = transaction
+    original = update.runner
+
+    def runner(args, timeout=15):
+        if args == ["/sbin/pfctl", "-sr"]:
+            return rules
+        return original(args, timeout=timeout)
+
+    update.runner = runner
+    with pytest.raises(updater.Refused, match="main PF DNS attachment"):
+        update.apply()
+    assert update.backup is None
+    assert not any("kickstart" in command or "-f" in command for command in calls)
+
+
+def test_parent_attachment_accepts_preceding_apple_scrub_anchors():
+    updater.verify_pf_main_attachment(
+        'scrub-anchor "com.apple/*" all fragment reassemble\n' + MAIN_FILTER_RULES
+    )
+
+
+@pytest.mark.parametrize("phase", ["postapply", "rollback"])
+def test_parent_attachment_is_checked_after_apply_and_during_rollback(transaction, phase):
+    update, before, _, _ = transaction
+    original = update.runner
+    main_reads = 0
+    proofs = 0
+    original_proof = update.behavior_proof
+
+    def runner(args, timeout=15):
+        nonlocal main_reads
+        if args == ["/sbin/pfctl", "-sr"]:
+            main_reads += 1
+            if main_reads == (2 if phase == "postapply" else 3):
+                return 'anchor "com.apple/*" all\n'
+        return original(args, timeout=timeout)
+
+    def proof():
+        nonlocal proofs
+        proofs += 1
+        if phase == "rollback" and proofs == 2:
+            raise updater.Refused("injected behavior failure after PF verification")
+        return original_proof()
+
+    update.runner = runner
+    update.behavior_proof = proof
+    with pytest.raises(updater.Refused, match="main PF DNS attachment"):
+        update.apply()
+    assert main_reads == 3
+    assert_preimage(update, before)
+    expected = "rolled_back" if phase == "postapply" else "rollback_failed"
+    assert json.loads((update.backup / "journal.json").read_text())["status"] == expected
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        lambda rows: [rows[-1], *rows[:-1]],
+        lambda rows: [*rows, rows[0]],
+        lambda rows: [rows[0], rows[0], *rows[2:]],
+        lambda rows: [*rows[:8], rows[8], rows[8], *rows[10:]],
+        lambda rows: rows[:-1],
+        lambda rows: [row.replace("no state", "keep state") for row in rows],
+    ],
+    ids=[
+        "block-before-pass",
+        "extra",
+        "duplicate-pass",
+        "duplicate-block",
+        "missing",
+        "changed-state",
+    ],
+)
+def test_preflight_refuses_reordered_extra_duplicate_or_changed_child_rules(transaction, rules):
+    update, _, _, calls = transaction
+    original = update.runner
+
+    def runner(args, timeout=15):
+        if args == ["/sbin/pfctl", "-a", updater.ANCHOR, "-sr"]:
+            return "\n".join(rules(expanded_pf_policy()))
+        return original(args, timeout=timeout)
+
+    update.runner = runner
+    with pytest.raises(updater.Refused, match="child PF rules"):
+        update.apply()
+    assert update.backup is None
+    assert not any("kickstart" in command or "-f" in command for command in calls)
+
+
+def test_optimizer_may_reorder_only_within_pass_and_block_sets(transaction):
+    update, _, _, _ = transaction
+    original = update.runner
+    rows = expanded_pf_policy()
+    reordered = "\n".join([*reversed(rows[:8]), *reversed(rows[8:])])
+
+    def runner(args, timeout=15):
+        if args == ["/sbin/pfctl", "-a", updater.ANCHOR, "-sr"]:
+            return reordered
+        return original(args, timeout=timeout)
+
+    update.runner = runner
+    backup = update.apply()
+    assert json.loads((backup / "journal.json").read_text())["status"] == "applied"

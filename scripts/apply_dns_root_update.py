@@ -86,6 +86,38 @@ def normalized(data: bytes) -> str:
     )
 
 
+def normalized_pf_rules(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Accept optimizer ordering only within the exact pass-then-block phases."""
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    if (
+        len(lines) != 12
+        or any(not line.startswith("pass ") for line in lines[:8])
+        or any(not line.startswith("block ") for line in lines[8:])
+    ):
+        raise Refused("DNS child PF rules must contain eight passes before four blocks")
+    passes, blocks = lines[:8], lines[8:]
+    if len(set(passes)) != 8 or len(set(blocks)) != 4:
+        raise Refused("DNS child PF rules contain duplicate passes or blocks")
+    return tuple(sorted(passes)), tuple(sorted(blocks))
+
+
+def verify_pf_main_attachment(text: str) -> None:
+    """Mirror the health guard's exact, ordered live parent-filter attachment."""
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    custom = {f'anchor "{ANCHOR}"', f'anchor "{ANCHOR}" all'}
+    apple = {'anchor "com.apple/*"', 'anchor "com.apple/*" all'}
+    custom_positions = [index for index, line in enumerate(lines) if line in custom]
+    apple_positions = [index for index, line in enumerate(lines) if line in apple]
+    if (
+        len(custom_positions) != 1
+        or sum(ANCHOR in line for line in lines) != 1
+        or not apple_positions
+        or custom_positions[0] >= apple_positions[0]
+        or any(not line.startswith("scrub-anchor ") for line in lines[: custom_positions[0]])
+    ):
+        raise Refused("live main PF DNS attachment must be exact, unique, and before filter rules")
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for key, value in pairs:
@@ -187,6 +219,7 @@ class RootUpdate:
         self.changed: list[str] = []
         self.token: bytes | None = None
         self.evidence: list[dict[str, Any]] = []
+        self.reset_rollback_deadline: Callable[[], None] | None = None
 
     def path(self, absolute: str) -> Path:
         return self.root / absolute.lstrip("/")
@@ -255,9 +288,17 @@ class RootUpdate:
         references = self.runner(["/sbin/pfctl", "-s", "References"])
         if self.token.decode("ascii").strip() not in re.findall(r"\b[0-9]+\b", references):
             raise Refused("existing PF token is absent from kernel references")
+        verify_pf_main_attachment(self.runner(["/sbin/pfctl", "-sr"]))
         nat = self.runner(["/sbin/pfctl", "-a", ANCHOR, "-sn"])
         if nat.strip():
             raise Refused("the DNS anchor unexpectedly contains NAT rules")
+        anchor_path = self.path(TARGETS["pf_anchor"][0])
+        if normalized(self.secure_path(anchor_path, 0o644)) != PF_POLICY:
+            raise Refused("root PF anchor does not contain the exact stateless DNS policy")
+        desired = self.runner(["/sbin/pfctl", "-vnf", str(anchor_path)])
+        actual = self.runner(["/sbin/pfctl", "-a", ANCHOR, "-sr"])
+        if normalized_pf_rules(actual) != normalized_pf_rules(desired):
+            raise Refused("live child PF rules differ from the canonical root anchor")
 
     def verify_job(self) -> None:
         state = self.runner(["/bin/launchctl", "print", JOB])
@@ -370,6 +411,8 @@ class RootUpdate:
 
     def rollback(self) -> None:
         assert self.backup is not None
+        if self.reset_rollback_deadline is not None:
+            self.reset_rollback_deadline()
         errors = []
         for key in reversed(self.changed):
             try:
@@ -434,6 +477,9 @@ class RootUpdate:
                 self.journal("checked")
                 return self.backup
             self.journal("applying")
+            # Publish the durable recovery path before the first live write.
+            # The coordinator can recover it even from partial timeout output.
+            print("PREPARED backup=" + str(self.backup), flush=True)
             try:
                 for key in ("pf_guard", "pf_enable", "pf_anchor", "frontdoor"):
                     name, mode, _ = TARGETS[key]
@@ -451,10 +497,7 @@ class RootUpdate:
                 self.verify_job()
                 actual = self.runner(["/sbin/pfctl", "-a", ANCHOR, "-sr"])
 
-                def canonical(text: str) -> list[str]:
-                    return sorted(line.strip() for line in text.splitlines() if line.strip())
-
-                if canonical(actual) != canonical(parsed):
+                if normalized_pf_rules(actual) != normalized_pf_rules(parsed):
                     raise Refused("live child PF rules differ from the parsed reviewed anchor")
                 for key, (name, mode, _) in TARGETS.items():
                     if (
@@ -570,12 +613,12 @@ def main(argv: list[str] | None = None) -> None:
         if args.check_only:
             raise Refused("check-only does not apply to rollback")
         backup = restore_backup(args.rollback_backup, args.manifest_sha256, own)
-        print("RESTORED backup=" + str(backup))
+        print("RESTORED backup=" + str(backup), flush=True)
         return
     data, manifest, assets = read_bundle(args.bundle, args.manifest_sha256)
     if sha256(own) != manifest["installer_sha256"]:
         raise Refused("private installer does not match the reviewed manifest")
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(
             sig,
             lambda signum, frame: (_ for _ in ()).throw(
@@ -583,10 +626,17 @@ def main(argv: list[str] | None = None) -> None:
             ),
         )
     update = RootUpdate(manifest, assets, data, args.manifest_sha256)
+
+    def reset_rollback_deadline() -> None:
+        signal.alarm(180)
+
+    update.reset_rollback_deadline = reset_rollback_deadline
+    signal.alarm(180)
     try:
         backup = update.apply(check_only=args.check_only)
-        print(("CHECKED" if args.check_only else "APPLIED") + " backup=" + str(backup))
+        print(("CHECKED" if args.check_only else "APPLIED") + " backup=" + str(backup), flush=True)
     finally:
+        signal.alarm(0)
         if update.backup:
             update.atomic_write(
                 update.backup / "commands.json",

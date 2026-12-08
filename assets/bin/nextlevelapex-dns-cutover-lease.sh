@@ -1112,6 +1112,9 @@ while [ ! -e "$command_status_file" ]; do
         exit 75
     fi
     if ! parent_command_group_active; then
+        # The runner may publish status and exit after the loop's absence
+        # check. Authenticate that completed handoff before declaring it lost.
+        load_command_status "$lease_token" && break
         printf '%s\n' "cutover command group exited without an authenticated status" >&2
         terminate_parent_command || true
         exit 75

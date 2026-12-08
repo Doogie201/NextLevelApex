@@ -266,6 +266,53 @@ def test_shell_invocation_survives_nonexecutable_source_recursion(
     assert not isolated_lease.sentinel.exists()
 
 
+def test_status_published_during_liveness_check_is_authenticated(
+    isolated_lease: IsolatedLease,
+    tmp_path: Path,
+) -> None:
+    gate = tmp_path / "allow-command-exit"
+    observed = tmp_path / "status-published-before-group-check"
+    original = '''parent_command_group_active()
+{
+    [ -n "$command_pgid" ] && process_group_is_active "$command_pgid"
+}'''
+    # The command waits until the loop has already observed no status.  Publish
+    # and exit during the liveness check, then exercise the real dead-group path.
+    controlled = '''parent_command_group_active()
+{
+    : > @GATE@
+    race_attempt=0
+    while [ "$race_attempt" -lt 100 ]; do
+        if [ -f "$command_status_file" ] &&
+            ! process_group_is_active "$command_pgid"; then
+            : > @OBSERVED@
+            return 1
+        fi
+        sleep 0.01
+        race_attempt=$(( race_attempt + 1 ))
+    done
+    return 1
+}'''.replace("@GATE@", shlex.quote(str(gate))).replace("@OBSERVED@", shlex.quote(str(observed)))
+    source = isolated_lease.script.read_text(encoding="utf-8")
+    assert source.count(original) == 1
+    isolated_lease.script.write_text(source.replace(original, controlled, 1), encoding="utf-8")
+
+    outcome = _run(
+        isolated_lease,
+        "/bin/sh",
+        "-c",
+        'while [ ! -f "$1" ]; do sleep 0.01; done; exit 23',
+        "status-race",
+        str(gate),
+        seconds=15,
+        timeout=25,
+    )
+
+    assert observed.exists(), outcome.stderr
+    assert outcome.returncode == 23, outcome.stderr
+    assert not isolated_lease.sentinel.exists()
+
+
 def test_normal_completion_drains_setsid_descendant_before_releasing_lease(
     isolated_lease: IsolatedLease,
     tmp_path: Path,

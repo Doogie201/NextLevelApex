@@ -95,6 +95,36 @@ The updater runs from a hash-verified root-owned private copy using the existing
 root-owned CLT Python 3.9 interpreter with `-I -S`. No Xcode-license change,
 global Python installation or Homebrew installation is required.
 
+The revised launcher pins both the coordinator bytes and the plan digest. The
+coordinator executes captured, verified bytes in both lease phases and constructs
+the fixed root bootstrap itself; a plan cannot supply executable arguments.
+The machine owner receives an external launcher digest for the Terminal command.
+Password entry finishes before the lease, and transaction commands use `sudo -n`.
+A flushed recovery receipt names the durable root backup before any live write;
+partial timeout output still permits rollback. The root transaction and rollback
+have separate deadlines. Active PF verification requires the DNS hook before
+filter rules and exactly eight passes before four blocks, while allowing
+optimizer reordering within each group.
+
+The cutover supervisor also rechecks authenticated completion after group exit.
+A deterministic regression proves a command that publishes status during the
+liveness check preserves its exit status and still drains descendants.
+
+## Dependency security maintenance
+
+The dashboard audit originally reported 24 advisories, including four critical.
+Next.js and Vitest were upgraded, compatible transitive patches were resolved,
+and a clean install now reports zero known npm advisories. Existing lint policy
+versions remain explicit pins; the dashboard README records that scope.
+All 207 dashboard tests, lint, TypeScript and the production build passed.
+
+The exact Python lock inventory was checked against version-specific official
+PyPI advisories. Nine flagged packages were updated, including the required
+FastAPI compatibility change for patched Starlette. All 73 resulting locked
+packages had zero active advisory records at verification time. Tool versions
+and commit hooks remain aligned. These are dated database results, not proof
+that every application path is free of defects.
+
 ## Native resolver qualification
 
 `scripts/native_dns/` provides isolated candidate authoring and qualification;
