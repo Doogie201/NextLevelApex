@@ -1,6 +1,8 @@
 ---
 
 name: Publish ✨
+permissions:
+  contents: read
 
 'on':
   push:
@@ -14,10 +16,10 @@ jobs:
       POETRY_VIRTUALENVS_IN_PROJECT: "true"
       POETRY_VIRTUALENVS_CREATE: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
@@ -30,7 +32,7 @@ jobs:
           "$RUNNER_TEMP/poetry-tool/bin/poetry" build
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@v2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           user: __token__
           password: ${{ secrets.PYPI_API_TOKEN }}
