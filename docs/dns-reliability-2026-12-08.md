@@ -43,12 +43,22 @@ volumes; this is a container-specification rollback, not a data-volume snapshot.
 The 09:36:21 real health summary reported `local-private`, `system_dns=ok`,
 `pihole_filtering=proven` and `pf=enabled-exact`, without the false correlation note.
 
-At the time this document was authored, the new root Corefile and associated
-contracts were **prepared, not yet applied**. They require the machine owner's
-password through the reviewed installer. The native replacement remains a
-candidate and is not the production resolver. Subsequent deployment evidence
-belongs with the installer receipt and verification report, not inferred from
-repository contents.
+The root/user forwarding update was applied at 11:29 EST (16:29 UTC) using the
+hash-verified revision-3 installer. All four root hashes, ownership/modes, user
+asset contracts, normal/blocked UDP and TCP answers, and a fresh `local-private`
+health cycle passed independent verification. The installer receipt records the
+root-private and user preimage backups. The native replacement remains isolated
+and is not the production resolver.
+
+A later 16:40 UTC health cycle reported fail-closed during severe host pressure.
+Paced checks at 16:41–16:42 found root/user proxy failures while Pi-hole and
+DNSCrypt remained responsive. Root/user probes recovered without auditor changes
+at 16:44, and real health returned `local-private` at 16:45. One-minute load peaked
+at 88.71 with FileProvider/iCloud processes dominating CPU, then fell to 6.17.
+Temporary dependency environments were moved outside Documents to reduce the
+investigation's indexing footprint. The correlation does not prove the failure's
+initiator or explain the root fallback stall. This deployment has not earned
+the sustained-availability promotion gate or “boring” status.
 
 ## Forwarding design
 
@@ -76,7 +86,9 @@ was injected.
 
 CI uses the pinned macOS 26 runner so the macOS process, lease and rollback
 protocols execute rather than being skipped on Linux. Python 3.11/3.12 checks
-remain.
+remain. CI and publishing use isolated Poetry 2.5.3 tooling compatible with the
+2.1 lock format; tool bootstrap pins are separate from the project environment
+and receive dependency-update checks.
 
 Canonical PF and CoreDNS assets generate embedded shell contracts and SHA-256
 pins via `scripts/sync_dns_contracts.py --write`. CI runs its `--check`. Root

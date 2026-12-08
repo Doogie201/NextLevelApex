@@ -2,7 +2,7 @@
 
 name: Publish ✨
 
-on:
+'on':
   push:
     tags:
       - 'v*.*.*'
@@ -10,6 +10,9 @@ on:
 jobs:
   publish-to-pypi:
     runs-on: ubuntu-latest
+    env:
+      POETRY_VIRTUALENVS_IN_PROJECT: "true"
+      POETRY_VIRTUALENVS_CREATE: "true"
     steps:
       - uses: actions/checkout@v4
 
@@ -20,10 +23,11 @@ jobs:
 
       - name: Install Poetry & Build
         run: |
-          python -m pip install --disable-pip-version-check poetry==1.8.2
-          poetry config virtualenvs.create false
-          poetry install --no-interaction --no-ansi
-          poetry build
+          python -m venv "$RUNNER_TEMP/poetry-tool"
+          "$RUNNER_TEMP/poetry-tool/bin/python" -m pip install \
+            --disable-pip-version-check -r .github/requirements-poetry.txt
+          "$RUNNER_TEMP/poetry-tool/bin/poetry" install --only main --no-interaction --no-ansi
+          "$RUNNER_TEMP/poetry-tool/bin/poetry" build
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@v2

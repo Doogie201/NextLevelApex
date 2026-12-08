@@ -1,4 +1,8 @@
 #!/bin/sh
+# Historical one-time bootstrap snapshot, retained for audit and regression tests.
+# Its deployment-specific pins intentionally do not track current assets. It is
+# not a maintenance entry point. Use scripts/build_dns_reliability_bundle.py and
+# the reviewed, externally hash-verified launcher for an existing installation.
 set -eu
 
 PATH=/usr/bin:/bin:/usr/sbin:/sbin

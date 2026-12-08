@@ -66,6 +66,14 @@ Supporting assumptions encoded in the repo:
 
 The [December reliability runbook](docs/dns-reliability-2026-12-08.md) distinguishes deployed changes from prepared updates and the native candidate. After changing canonical PF/CoreDNS assets, run `poetry run python scripts/sync_dns_contracts.py --write`; CI requires `--check` to pass.
 
+For the existing root installation, `scripts/build_dns_reliability_bundle.py`
+freezes a reviewed update with exact preimages, external hash pins and rollback.
+The hidden `.codex-dns-root-plane-install.sh` is a historical one-time bootstrap
+snapshot with deployment-specific pins, retained for audit and regression tests;
+it is not the current maintenance entry point. Native replacement tooling under
+`scripts/native_dns/` is isolated qualification tooling and has no production
+cutover path.
+
 ### Fresh-Machine DNSCrypt Proxy Bootstrap
 
 The canonical `DNS Stack Setup` task owns the host DNSCrypt Proxy deliberately:
